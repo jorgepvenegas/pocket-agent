@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KIT_DIR="$SCRIPT_DIR/agents"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./sbx-rex up <name> [workspace] [--clone] [--port 7297]
+  ./sbx-rex down <name>
+
+Commands:
+  up    Create sandbox, sync sbx proxy/secret env for Rex, start Rex server on 127.0.0.1:<port>, and register host
+  down  Remove sandbox and remove host from rex hosts
+EOF
+  exit 1
+}
+
+sync_env_and_start_rex() {
+  local name="$1"
+  sbx exec "$name" bash -c '
+    python3 - <<'"'"'PY'"'"'
+import os, shlex
+
+exact = {
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY",
+    "NPM_CONFIG_PREFIX", "JAVA_TOOL_OPTIONS",
+    "GH_TOKEN", "GITHUB_TOKEN", "TZ",
+    "MCP_SENTINEL_TOKEN_NAME",
+}
+prefixes = ("SANDBOX_",)
+suffixes = ("_API_KEY", "_TOKEN")
+
+lines = []
+for k in sorted(os.environ):
+    if k in exact or k.startswith(prefixes) or k.endswith(suffixes):
+        lines.append(f"export {k}={shlex.quote(os.environ[k])}")
+
+with open("/etc/sandbox-persistent.sh", "w") as f:
+    f.write("\n".join(lines) + "\n")
+PY
+    rex server start --extra-listen 0.0.0.0:7297 --allow-anonymous
+  '
+}
+
+cmd="${1:-}"
+shift || usage
+
+case "$cmd" in
+  up)
+    name="${1:-}"
+    [[ -n "$name" ]] || usage
+    shift
+
+    workspace=""
+    clone_flag=()
+    port="7297"
+
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --clone) clone_flag=(--clone); shift ;;
+        --port) port="${2:?missing port}"; shift 2 ;;
+        -h|--help) usage ;;
+        *) workspace="$1"; shift ;;
+      esac
+    done
+
+    create_args=(--name "$name" -p "127.0.0.1:${port}:7297")
+    [[ ${#clone_flag[@]} -gt 0 ]] && create_args+=("${clone_flag[@]}")
+    create_args+=("$KIT_DIR")
+    [[ -n "$workspace" ]] && create_args+=("$workspace")
+
+    sbx create "${create_args[@]}"
+    sync_env_and_start_rex "$name"
+
+    rex hosts remove "$name" >/dev/null 2>&1 || true
+    rex hosts add "$name" "http://127.0.0.1:${port}"
+    if [[ -z "$(rex -S "$name" ls --json 2>/dev/null | jq -r '.sessions[0].session_id // empty')" ]]; then
+      rex -S "$name" new sandbox >/dev/null
+    fi
+    echo "Ready: rex -S $name ls  (or open '$name' in Rex for Mac)"
+    ;;
+
+  down)
+    name="${1:-}"
+    [[ -n "$name" ]] || usage
+    sbx rm --force "$name" || true
+    rex hosts remove "$name" || true
+    ;;
+
+  *)
+    usage
+    ;;
+esac

@@ -14,13 +14,21 @@ RUN export HOME=/root \
  && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
  && if [ -f /usr/local/lib/node_modules/corepack/dist/corepack.js ]; then \
       ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack; \
-    fi \
+    fi
+
+# Install pi, omp, and agy
+RUN export HOME=/root \
  && npm install -g @earendil-works/pi-coding-agent@latest \
  && curl -fsSL https://omp.sh/install | PI_INSTALL_DIR=/usr/local/bin sh -s -- --binary \
  && curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /usr/local/bin \
  && rm -rf /root/.npm /root/.cache /root/.config /root/.local \
- && chmod 0755 /usr/local/bin/agy /usr/local/bin/omp \
- && node -v && pi --version && omp --version && agy --version
+ && chmod 0755 /usr/local/bin/agy /usr/local/bin/omp
+
+# Install Rex server + network helpers (rex-net-tailscale, rex-net-pair)
+RUN export HOME=/root \
+ && curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel preview \
+ && chmod 0755 /usr/local/bin/rex \
+ && node -v && pi --version && omp --version && agy --version && rex version
 
 USER agent
 WORKDIR /home/agent/workspace
