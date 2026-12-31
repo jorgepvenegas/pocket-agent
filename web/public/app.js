@@ -1,0 +1,967 @@
+// Mobile-first PWA frontend for sbx-web
+
+const state = {
+  view: "home", // "home" | "chat"
+  sandboxes: [],
+  repos: [],
+  currentName: null,
+  currentSandbox: null,
+  messages: [],
+  busy: false,
+  sse: null,
+  logs: [],
+  homeTimer: null,
+  newForm: {
+    cloneMode: true,
+    agent: "pi",
+  },
+  menuAgent: "pi",
+};
+
+const $ = (id) => document.getElementById(id);
+
+// --- Utilities ---
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function relativeTime(ts) {
+  if (!ts) return "";
+  const diff = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diff < 10) return "now";
+  if (diff < 60) return `${diff}s`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  return `${Math.floor(diff / 86400)}d`;
+}
+
+let toastTimer = null;
+function showToast(msg, ms = 2600) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+// Lightweight safe Markdown renderer (fenced code, inline code, links, bold/italic, lists, headings)
+function renderMarkdown(raw) {
+  if (!raw) return "";
+  const codeBlocks = [];
+  let text = String(raw).replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push({ lang: lang || "code", code });
+    return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  text = escapeHtml(text);
+
+  // Headings
+  text = text.replace(/^### (.+)$/gm, "<h3>$1</h3>");
+  text = text.replace(/^## (.+)$/gm, "<h2>$1</h2>");
+  text = text.replace(/^# (.+)$/gm, "<h1>$1</h1>");
+
+  // Inline code
+  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+
+  // Bold & italic
+  text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+
+  // Links (only http/https)
+  text = text.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  );
+
+  // Paragraphs & simple bullet lists
+  const lines = text.split("\n");
+  const out = [];
+  let inList = false;
+  let para = [];
+
+  const flushPara = () => {
+    if (para.length) {
+      out.push(`<p>${para.join("<br>")}</p>`);
+      para = [];
+    }
+  };
+  const closeList = () => {
+    if (inList) {
+      out.push("</ul>");
+      inList = false;
+    }
+  };
+
+  for (const line of lines) {
+    if (/^\u0000CODEBLOCK_\d+\u0000$/.test(line.trim())) {
+      flushPara();
+      closeList();
+      out.push(line.trim());
+    } else if (/^<h[1-3]>/.test(line)) {
+      flushPara();
+      closeList();
+      out.push(line);
+    } else if (/^\s*[-*]\s+(.+)$/.test(line)) {
+      flushPara();
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      out.push(`<li>${line.replace(/^\s*[-*]\s+/, "")}</li>`);
+    } else if (line.trim() === "") {
+      flushPara();
+      closeList();
+    } else {
+      closeList();
+      para.push(line);
+    }
+  }
+  flushPara();
+  closeList();
+
+  let html = out.join("");
+  html = html.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idxStr) => {
+    const blk = codeBlocks[Number(idxStr)];
+    const safeCode = escapeHtml(blk.code.replace(/\n$/, ""));
+    return `<div class="code-block"><div class="code-block-header"><span>${escapeHtml(
+      blk.lang
+    )}</span><button type="button" class="chip copy-code-btn">Copy</button></div><pre><code>${safeCode}</code></pre></div>`;
+  });
+
+  return html;
+}
+
+function summarizeToolArgs(name, args) {
+  if (!args || typeof args !== "object") return "";
+  if (typeof args.command === "string") return args.command;
+  if (typeof args.CommandLine === "string") return args.CommandLine;
+  if (typeof args.path === "string") return args.path;
+  if (typeof args.Path === "string") return args.Path;
+  if (typeof args.query === "string") return args.query;
+  const keys = Object.keys(args);
+  if (!keys.length) return "";
+  const first = args[keys[0]];
+  return typeof first === "string" ? first : JSON.stringify(args).slice(0, 80);
+}
+
+// --- View Routing ---
+
+function showHome() {
+  disconnectSSE();
+  state.view = "home";
+  state.currentName = null;
+  state.currentSandbox = null;
+  $("view-chat").classList.remove("active");
+  $("view-home").classList.add("active");
+  if (location.hash) history.replaceState(null, "", "/");
+  loadSandboxes();
+  clearInterval(state.homeTimer);
+  state.homeTimer = setInterval(loadSandboxes, 8000);
+}
+
+async function openSandbox(name) {
+  clearInterval(state.homeTimer);
+  state.view = "chat";
+  state.currentName = name;
+  $("view-home").classList.remove("active");
+  $("view-chat").classList.add("active");
+  $("chat-title").textContent = name;
+  $("chat-subtitle").textContent = "Loading…";
+  $("chat-messages").innerHTML = `<div class="empty-state"><p>Loading conversation…</p></div>`;
+  if (location.hash !== `#${encodeURIComponent(name)}`) {
+    history.replaceState(null, "", `#${encodeURIComponent(name)}`);
+  }
+
+  await loadMessages(name, true);
+  connectSSE(name);
+}
+
+// --- Home: Sandboxes List ---
+
+async function loadSandboxes() {
+  try {
+    const { sandboxes } = await api("/api/sandboxes");
+    state.sandboxes = sandboxes || [];
+    renderSandboxList();
+  } catch (err) {
+    $("sandbox-list").innerHTML = `<div class="empty-state"><p>Failed to load sandboxes: ${escapeHtml(
+      err.message
+    )}</p></div>`;
+  }
+}
+
+function renderSandboxList() {
+  const list = $("sandbox-list");
+  if (!state.sandboxes.length) {
+    list.innerHTML = `
+      <div class="empty-state">
+        <p>No active sandboxes yet.</p>
+        <button id="btn-empty-new" class="btn btn-primary">+ New Sandbox</button>
+      </div>`;
+    $("btn-empty-new")?.addEventListener("click", openNewSandboxModal);
+    return;
+  }
+
+  list.innerHTML = state.sandboxes
+    .map((s) => {
+      const dotClass =
+        s.runStatus === "busy"
+          ? "busy"
+          : s.runStatus === "creating"
+            ? "creating"
+            : s.vmStatus === "running"
+              ? "running"
+              : "stopped";
+      const repoLabel = s.repoName
+        ? `${s.repoName}${s.cloneMode ? " · clone" : " · mount"}`
+        : "empty workspace";
+      return `
+        <button class="sandbox-card" data-open-sandbox="${escapeHtml(s.name)}">
+          <div class="card-top">
+            <div class="card-name truncate">
+              <span class="status-dot ${dotClass}"></span>
+              <span class="truncate">${escapeHtml(s.name)}</span>
+            </div>
+            <span class="card-time">${relativeTime(s.lastActivityAt)}</span>
+          </div>
+          <div class="card-badges">
+            <span class="badge badge-agent">${escapeHtml(s.agent)}</span>
+            <span class="badge">${escapeHtml(repoLabel)}</span>
+            ${
+              s.runStatus === "busy"
+                ? `<span class="badge badge-busy">running turn</span>`
+                : s.runStatus === "creating"
+                  ? `<span class="badge badge-busy">starting VM</span>`
+                  : `<span class="badge">${escapeHtml(s.vmStatus)}</span>`
+            }
+          </div>
+          ${
+            s.lastPreview
+              ? `<div class="card-preview">${escapeHtml(s.lastPreview)}</div>`
+              : ""
+          }
+        </button>`;
+    })
+    .join("");
+
+  list.querySelectorAll("[data-open-sandbox]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openSandbox(btn.getAttribute("data-open-sandbox"));
+    });
+  });
+}
+
+// --- New Sandbox Modal ---
+
+async function openNewSandboxModal() {
+  $("new-error").classList.add("hidden");
+  $("new-name").value = "";
+  $("modal-new").classList.remove("hidden");
+
+  const select = $("new-repo");
+  select.innerHTML = `<option value="">Loading ~/code…</option>`;
+  try {
+    const { repos } = await api("/api/repos");
+    state.repos = repos || [];
+    select.innerHTML = [
+      `<option value="">No repo (empty workspace)</option>`,
+      ...state.repos.map(
+        (r) =>
+          `<option value="${escapeHtml(r.path)}">${escapeHtml(r.name)}${
+            r.branch ? ` (${escapeHtml(r.branch)})` : ""
+          }</option>`
+      ),
+    ].join("");
+  } catch {
+    select.innerHTML = `<option value="">No repo (empty workspace)</option>`;
+  }
+  updateNewModeVisibility();
+}
+
+function updateNewModeVisibility() {
+  const hasRepo = Boolean($("new-repo").value);
+  $("new-mode-wrap").classList.toggle("hidden", !hasRepo);
+}
+
+function syncNewModelPlaceholder() {
+  const input = $("new-model");
+  input.placeholder =
+    state.newForm.agent === "agy" ? "Default agy model" : "deepseek/deepseek-flash";
+}
+
+async function submitNewSandbox(e) {
+  e.preventDefault();
+  const btn = $("btn-create-submit");
+  const errEl = $("new-error");
+  errEl.classList.add("hidden");
+  btn.disabled = true;
+  btn.textContent = "Creating sandbox VM…";
+
+  try {
+    const payload = {
+      name: $("new-name").value.trim() || undefined,
+      repoPath: $("new-repo").value || null,
+      cloneMode: state.newForm.cloneMode,
+      agent: state.newForm.agent,
+      model: $("new-model").value.trim() || undefined,
+    };
+    const { sandbox } = await api("/api/sandboxes", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    closeModal("modal-new");
+    showToast(`Created ${sandbox.name}`);
+    await openSandbox(sandbox.name);
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Create Sandbox";
+  }
+}
+
+// --- Chat View ---
+
+async function loadMessages(name, scrollBottom = false) {
+  try {
+    const data = await api(`/api/sandboxes/${encodeURIComponent(name)}/messages`);
+    if (state.currentName !== name) return;
+    state.currentSandbox = data.sandbox;
+    state.messages = data.messages || [];
+    state.busy = Boolean(data.busy);
+    renderChatHeader();
+    renderMessages(scrollBottom);
+    renderComposerState();
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function renderChatHeader() {
+  const s = state.currentSandbox;
+  $("chat-title").textContent = state.currentName || "";
+  const dot = $("chat-status-dot");
+  dot.className = `status-dot ${state.busy ? "busy" : "running"}`;
+  if (!s) return;
+  const parts = [s.agent];
+  if (s.model) parts.push(s.model);
+  if (s.repo_name) parts.push(s.repo_name);
+  $("chat-subtitle").textContent = parts.join(" · ");
+}
+
+function renderComposerState() {
+  $("btn-send").classList.toggle("hidden", state.busy);
+  $("btn-stop").classList.toggle("hidden", !state.busy);
+  $("chat-input").disabled = state.busy;
+  $("chat-status-dot").className = `status-dot ${state.busy ? "busy" : "running"}`;
+}
+
+function isNearBottom(el) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+}
+
+function renderMessages(forceScroll = false) {
+  const container = $("chat-messages");
+  const shouldScroll = forceScroll || isNearBottom(container);
+
+  if (!state.messages.length) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <p>Ready in <strong>${escapeHtml(state.currentName)}</strong>.</p>
+        <p class="small">Send a prompt below — runs continue even if you lock your phone.</p>
+      </div>`;
+    return;
+  }
+
+  // Remember which <details> elements the user expanded so live re-renders keep them open
+  const openDetails = new Set();
+  container.querySelectorAll("details[data-detail-key][open]").forEach((el) => {
+    openDetails.add(el.getAttribute("data-detail-key"));
+  });
+
+  container.innerHTML = state.messages
+    .map((m) => {
+      if (m.role === "user") {
+        return `<div class="msg msg-user">${escapeHtml(m.content)}</div>`;
+      }
+      const thinkKey = `think-${m.id}`;
+      const thinkingHtml = m.thinking
+        ? `<details class="collapsible" data-detail-key="${thinkKey}"${
+            openDetails.has(thinkKey) ? " open" : ""
+          }>
+            <summary><span>Thinking</span><span class="muted">${m.thinking.length} chars</span></summary>
+            <div class="collapsible-body thinking-body">${escapeHtml(m.thinking)}</div>
+          </details>`
+        : "";
+
+      const toolsHtml = (m.tool_calls || [])
+        .map((t) => {
+          const key = `tool-${m.id}-${t.id}`;
+          const preview = summarizeToolArgs(t.name, t.args);
+          const statusLabel =
+            t.status === "running"
+              ? "running…"
+              : t.status === "error"
+                ? "error"
+                : t.durationMs !== undefined
+                  ? `${t.durationMs}ms ✓`
+                  : "✓";
+          const argsPretty =
+            t.args && Object.keys(t.args).length ? JSON.stringify(t.args, null, 2) : "";
+          const bodyParts = [];
+          if (argsPretty) bodyParts.push(`Args:\n${argsPretty}`);
+          if (t.output) bodyParts.push(`Output:\n${t.output}`);
+          return `<details class="collapsible" data-detail-key="${escapeHtml(key)}"${
+            openDetails.has(key) ? " open" : ""
+          }>
+            <summary>
+              <span class="tool-summary-left">
+                <span class="tool-name">${escapeHtml(t.name)}</span>
+                <span class="tool-arg-preview">${escapeHtml(preview)}</span>
+              </span>
+              <span class="tool-status ${escapeHtml(t.status)}">${escapeHtml(statusLabel)}</span>
+            </summary>
+            <div class="collapsible-body">${escapeHtml(bodyParts.join("\n\n") || "(no output)")}</div>
+          </details>`;
+        })
+        .join("");
+
+      const streamingTag =
+        m.status === "streaming"
+          ? `<span class="streaming-indicator">● Streaming…</span>`
+          : `<span>${escapeHtml(m.agent || "")}${m.model ? ` · ${escapeHtml(m.model)}` : ""}</span>`;
+
+      const errHtml = m.error
+        ? `<div class="msg-error">${escapeHtml(m.error)}</div>`
+        : "";
+
+      return `
+        <div class="msg msg-assistant" data-msg-id="${m.id}">
+          <div class="msg-meta">
+            ${streamingTag}
+            <span>${relativeTime(m.updated_at || m.created_at)}</span>
+          </div>
+          ${thinkingHtml}
+          ${toolsHtml}
+          ${m.content ? `<div class="msg-content">${renderMarkdown(m.content)}</div>` : ""}
+          ${errHtml}
+        </div>`;
+    })
+    .join("");
+
+  container.querySelectorAll(".copy-code-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const code = btn.closest(".code-block")?.querySelector("code")?.textContent || "";
+      navigator.clipboard?.writeText(code).then(() => showToast("Copied code"));
+    });
+  });
+
+  if (shouldScroll) {
+    container.scrollTop = container.scrollHeight;
+  }
+}
+
+let renderScheduled = false;
+function scheduleRenderMessages() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  requestAnimationFrame(() => {
+    renderScheduled = false;
+    renderMessages(false);
+  });
+}
+
+function findOrAddMessage(msg) {
+  const idx = state.messages.findIndex((m) => m.id === msg.id);
+  if (idx >= 0) {
+    state.messages[idx] = msg;
+  } else {
+    state.messages.push(msg);
+  }
+}
+
+function connectSSE(name) {
+  disconnectSSE();
+  const es = new EventSource(`/api/sandboxes/${encodeURIComponent(name)}/stream`);
+  state.sse = es;
+
+  es.addEventListener("snapshot", (ev) => {
+    const data = JSON.parse(ev.data);
+    state.busy = Boolean(data.busy);
+    if (data.message) {
+      findOrAddMessage(data.message);
+      renderMessages(false);
+    }
+    renderComposerState();
+  });
+
+  es.addEventListener("run_start", (ev) => {
+    const data = JSON.parse(ev.data);
+    state.busy = true;
+    if (data.userMessage) findOrAddMessage(data.userMessage);
+    if (data.assistantMessage) findOrAddMessage(data.assistantMessage);
+    renderComposerState();
+    renderMessages(true);
+  });
+
+  es.addEventListener("thinking_delta", (ev) => {
+    const data = JSON.parse(ev.data);
+    const msg = state.messages.find((m) => m.id === data.messageId);
+    if (msg) {
+      msg.thinking = (msg.thinking || "") + data.delta;
+      scheduleRenderMessages();
+    }
+  });
+
+  es.addEventListener("text_delta", (ev) => {
+    const data = JSON.parse(ev.data);
+    const msg = state.messages.find((m) => m.id === data.messageId);
+    if (msg) {
+      msg.content = (msg.content || "") + data.delta;
+      scheduleRenderMessages();
+    }
+  });
+
+  for (const evtName of ["tool_start", "tool_update", "tool_end"]) {
+    es.addEventListener(evtName, (ev) => {
+      const data = JSON.parse(ev.data);
+      const msg = state.messages.find((m) => m.id === data.messageId);
+      if (msg && data.tool) {
+        msg.tool_calls = msg.tool_calls || [];
+        const idx = msg.tool_calls.findIndex((t) => t.id === data.tool.id);
+        if (idx >= 0) msg.tool_calls[idx] = data.tool;
+        else msg.tool_calls.push(data.tool);
+        scheduleRenderMessages();
+      }
+    });
+  }
+
+  es.addEventListener("run_end", (ev) => {
+    const data = JSON.parse(ev.data);
+    state.busy = false;
+    if (data.message) {
+      findOrAddMessage(data.message);
+    }
+    renderComposerState();
+    renderMessages(false);
+  });
+
+  es.addEventListener("log", (ev) => {
+    const entry = JSON.parse(ev.data);
+    state.logs.push(entry);
+    if (state.logs.length > 500) state.logs.shift();
+    if (!$("drawer-logs").classList.contains("hidden")) {
+      renderLogs(true);
+    }
+  });
+}
+
+function disconnectSSE() {
+  if (state.sse) {
+    state.sse.close();
+    state.sse = null;
+  }
+}
+
+async function sendPrompt(e) {
+  e.preventDefault();
+  if (state.busy || !state.currentName) return;
+  const input = $("chat-input");
+  const prompt = input.value.trim();
+  if (!prompt) return;
+
+  input.value = "";
+  autoGrowTextarea(input);
+  state.busy = true;
+  renderComposerState();
+
+  try {
+    const data = await api(`/api/sandboxes/${encodeURIComponent(state.currentName)}/messages`, {
+      method: "POST",
+      body: JSON.stringify({ prompt }),
+    });
+    if (data.userMessage) findOrAddMessage(data.userMessage);
+    if (data.assistantMessage) findOrAddMessage(data.assistantMessage);
+    renderMessages(true);
+  } catch (err) {
+    state.busy = false;
+    renderComposerState();
+    input.value = prompt;
+    showToast(err.message);
+  }
+}
+
+async function cancelActiveTurn() {
+  if (!state.currentName) return;
+  try {
+    await api(`/api/sandboxes/${encodeURIComponent(state.currentName)}/cancel`, {
+      method: "POST",
+    });
+    showToast("Stopping turn…");
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+function autoGrowTextarea(el) {
+  el.style.height = "auto";
+  el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+}
+
+// --- Diff Drawer ---
+
+async function openDiffDrawer() {
+  if (!state.currentName) return;
+  $("drawer-diff").classList.remove("hidden");
+  await loadDiff();
+}
+
+async function loadDiff() {
+  const name = state.currentName;
+  if (!name) return;
+  const body = $("diff-body");
+  const fetchBtn = $("btn-fetch-mac");
+  body.innerHTML = `<div class="empty-state"><p>Loading git diff…</p></div>`;
+  fetchBtn.classList.add("hidden");
+
+  try {
+    const data = await api(`/api/sandboxes/${encodeURIComponent(name)}/diff`);
+    $("diff-meta").textContent = [data.branch, data.workingDir].filter(Boolean).join(" · ");
+    fetchBtn.classList.toggle("hidden", !data.canFetch);
+
+    if (!data.isGitRepo) {
+      body.innerHTML = `<div class="empty-state"><p>Working directory is not a git repository.</p><p class="small">${escapeHtml(
+        data.workingDir
+      )}</p></div>`;
+      return;
+    }
+
+    const sections = [];
+
+    if (data.statusShort) {
+      sections.push(`
+        <div class="diff-section">
+          <h4>Working Tree Status</h4>
+          <pre class="diff-pre">${escapeHtml(data.statusShort.trim())}</pre>
+        </div>`);
+    }
+
+    if (data.commits && data.commits.length) {
+      const heading = data.commitsAheadOnly ? "Commits Ahead" : "Recent Commits";
+      sections.push(`
+        <div class="diff-section">
+          <h4>${heading}</h4>
+          <div class="commit-list">
+            ${data.commits
+              .map(
+                (c) => `
+              <div class="commit-row">
+                <span class="commit-hash">${escapeHtml(c.hash)}</span>
+                <span class="min-w-0 truncate" style="flex:1">${escapeHtml(c.subject)}</span>
+                <span class="muted small">${escapeHtml(c.relativeDate)}</span>
+              </div>`
+              )
+              .join("")}
+          </div>
+        </div>`);
+    }
+
+    if (data.diff) {
+      const formatted = data.diff
+        .split("\n")
+        .map((line) => {
+          let cls = "diff-line";
+          if (line.startsWith("diff --git") || line.startsWith("+++") || line.startsWith("---")) {
+            cls += " diff-file";
+          } else if (line.startsWith("@@")) {
+            cls += " diff-hunk";
+          } else if (line.startsWith("+")) {
+            cls += " diff-add";
+          } else if (line.startsWith("-")) {
+            cls += " diff-del";
+          }
+          return `<span class="${cls}">${escapeHtml(line)}</span>`;
+        })
+        .join("");
+      sections.push(`
+        <div class="diff-section">
+          <h4>Uncommitted Diff${data.truncated ? " (truncated)" : ""}</h4>
+          <pre class="diff-pre">${formatted}</pre>
+        </div>`);
+    } else if (!data.statusShort) {
+      sections.push(`<div class="empty-state"><p>Working tree is clean.</p></div>`);
+    }
+
+    body.innerHTML = sections.join("");
+  } catch (err) {
+    body.innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function fetchToMac() {
+  const name = state.currentName;
+  if (!name) return;
+  const btn = $("btn-fetch-mac");
+  btn.disabled = true;
+  btn.textContent = "Fetching…";
+  try {
+    const res = await api(`/api/sandboxes/${encodeURIComponent(name)}/fetch`, {
+      method: "POST",
+    });
+    showToast(`Fetched ${res.remote}`);
+  } catch (err) {
+    showToast(err.message, 3800);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Fetch to Mac";
+  }
+}
+
+// --- Logs Drawer ---
+
+async function openLogsDrawer() {
+  if (!state.currentName) return;
+  $("drawer-logs").classList.remove("hidden");
+  await loadLogs();
+}
+
+async function loadLogs() {
+  if (!state.currentName) return;
+  try {
+    const { logs } = await api(
+      `/api/sandboxes/${encodeURIComponent(state.currentName)}/logs?limit=300`
+    );
+    state.logs = logs || [];
+    renderLogs(true);
+  } catch (err) {
+    $("logs-body").innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderLogs(scrollBottom = false) {
+  const body = $("logs-body");
+  const compact = $("logs-hide-json").checked;
+  const filtered = compact
+    ? state.logs.filter((l) => !(l.stream === "stdout" && l.line.trim().startsWith("{")))
+    : state.logs;
+
+  if (!filtered.length) {
+    body.innerHTML = `<div class="empty-state"><p>No logs yet.</p></div>`;
+    return;
+  }
+
+  body.innerHTML = filtered
+    .map(
+      (l) =>
+        `<div class="log-line log-${escapeHtml(l.stream)}">${escapeHtml(l.line)}</div>`
+    )
+    .join("");
+
+  if (scrollBottom) {
+    body.scrollTop = body.scrollHeight;
+  }
+}
+
+async function runQuickExec(e) {
+  e.preventDefault();
+  if (!state.currentName) return;
+  const input = $("exec-input");
+  const cmd = input.value.trim();
+  if (!cmd) return;
+  const btn = $("btn-exec-run");
+  btn.disabled = true;
+  input.value = "";
+  try {
+    await api(`/api/sandboxes/${encodeURIComponent(state.currentName)}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ command: cmd }),
+    });
+    await loadLogs();
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// --- Settings / Menu Modal ---
+
+function openMenuModal() {
+  if (!state.currentSandbox) return;
+  state.menuAgent = state.currentSandbox.agent || "pi";
+  $("menu-model").value = state.currentSandbox.model || "";
+  $("menu-agent-seg").querySelectorAll(".seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-agent") === state.menuAgent);
+  });
+  $("modal-menu").classList.remove("hidden");
+}
+
+async function saveSandboxSettings() {
+  if (!state.currentName) return;
+  const btn = $("btn-save-settings");
+  btn.disabled = true;
+  try {
+    const { sandbox } = await api(
+      `/api/sandboxes/${encodeURIComponent(state.currentName)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          agent: state.menuAgent,
+          model: $("menu-model").value.trim() || null,
+        }),
+      }
+    );
+    state.currentSandbox = sandbox;
+    renderChatHeader();
+    closeModal("modal-menu");
+    showToast(`Switched to ${sandbox.agent}`);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function deleteCurrentSandbox() {
+  const name = state.currentName;
+  if (!name) return;
+  if (!confirm(`Delete sandbox "${name}"? This stops and removes the microVM.`)) {
+    return;
+  }
+  const btn = $("btn-delete-sandbox");
+  btn.disabled = true;
+  btn.textContent = "Deleting…";
+  try {
+    await api(`/api/sandboxes/${encodeURIComponent(name)}`, { method: "DELETE" });
+    closeModal("modal-menu");
+    showToast(`Deleted ${name}`);
+    showHome();
+  } catch (err) {
+    showToast(err.message, 3800);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Delete Sandbox";
+  }
+}
+
+function closeModal(id) {
+  $(id)?.classList.add("hidden");
+}
+
+// --- Event Wiring ---
+
+function init() {
+  $("btn-refresh-list").addEventListener("click", loadSandboxes);
+  $("btn-new-sandbox").addEventListener("click", openNewSandboxModal);
+  $("btn-back").addEventListener("click", showHome);
+  $("btn-open-diff").addEventListener("click", openDiffDrawer);
+  $("btn-refresh-diff").addEventListener("click", loadDiff);
+  $("btn-fetch-mac").addEventListener("click", fetchToMac);
+  $("btn-open-logs").addEventListener("click", openLogsDrawer);
+  $("btn-refresh-logs").addEventListener("click", loadLogs);
+  $("logs-hide-json").addEventListener("change", () => renderLogs(true));
+  $("form-quick-exec").addEventListener("submit", runQuickExec);
+  $("btn-open-menu").addEventListener("click", openMenuModal);
+  $("btn-save-settings").addEventListener("click", saveSandboxSettings);
+  $("btn-delete-sandbox").addEventListener("click", deleteCurrentSandbox);
+  $("form-new-sandbox").addEventListener("submit", submitNewSandbox);
+  $("new-repo").addEventListener("change", updateNewModeVisibility);
+  $("chat-form").addEventListener("submit", sendPrompt);
+  $("btn-stop").addEventListener("click", cancelActiveTurn);
+
+  const chatInput = $("chat-input");
+  chatInput.addEventListener("input", () => autoGrowTextarea(chatInput));
+  chatInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth >= 640) {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    }
+  });
+
+  // Segmented controls
+  document.querySelectorAll("#new-mode-wrap .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.newForm.cloneMode = btn.getAttribute("data-clone") === "true";
+      document.querySelectorAll("#new-mode-wrap .seg-btn").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+    });
+  });
+
+  document.querySelectorAll("#new-agent-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.newForm.agent = btn.getAttribute("data-agent");
+      document.querySelectorAll("#new-agent-seg .seg-btn").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+      syncNewModelPlaceholder();
+    });
+  });
+
+  document.querySelectorAll("#menu-agent-seg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.menuAgent = btn.getAttribute("data-agent");
+      document.querySelectorAll("#menu-agent-seg .seg-btn").forEach((b) =>
+        b.classList.toggle("active", b === btn)
+      );
+    });
+  });
+
+  // Model preset chips
+  document.querySelectorAll("[data-model-target]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const target = $(chip.getAttribute("data-model-target"));
+      if (target) target.value = chip.getAttribute("data-model-val") || "";
+    });
+  });
+
+  // Modal close triggers
+  document.querySelectorAll("[data-close]").forEach((el) => {
+    el.addEventListener("click", () => closeModal(el.getAttribute("data-close")));
+  });
+
+  // Re-sync cleanly when unlocking iPhone or returning to PWA
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      if (state.view === "chat" && state.currentName) {
+        loadMessages(state.currentName, false);
+        connectSSE(state.currentName);
+      } else if (state.view === "home") {
+        loadSandboxes();
+      }
+    }
+  });
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+
+  // Deep link via URL hash (#sandbox-name)
+  const initialHash = decodeURIComponent(location.hash.replace(/^#/, "")).trim();
+  if (initialHash) {
+    openSandbox(initialHash);
+  } else {
+    showHome();
+  }
+}
+
+init();

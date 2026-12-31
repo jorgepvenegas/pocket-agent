@@ -1,0 +1,502 @@
+import { existsSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { getAdapter } from "./adapters/index.ts";
+import { StateDB } from "./db.ts";
+import { TurnRunner } from "./runner.ts";
+import {
+  assertValidSandboxName,
+  createSandboxHost,
+  destroySandboxHost,
+  fetchCloneToHost,
+  generateSandboxName,
+  getSandboxDiff,
+  inspectSandbox,
+  listCodeRepos,
+  listLiveSandboxes,
+  runSandboxShell,
+} from "./sbx.ts";
+import type { AgentType, SandboxSummary } from "./types.ts";
+
+const PUBLIC_DIR = resolve(import.meta.dir, "../public");
+const PORT = Number(process.env.PORT || process.env.SBX_WEB_PORT || 4321);
+const HOST = process.env.HOST || process.env.SBX_WEB_HOST || "127.0.0.1";
+
+const VALID_AGENTS = new Set<AgentType>(["pi", "omp", "agy"]);
+
+function parseAgent(raw: unknown, fallback: AgentType = "pi"): AgentType {
+  if (typeof raw === "string" && VALID_AGENTS.has(raw as AgentType)) {
+    return raw as AgentType;
+  }
+  return fallback;
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+function errorJson(message: string, status = 400): Response {
+  return json({ error: message }, status);
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function serveStatic(pathname: string): Response | null {
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  const fullPath = resolve(PUBLIC_DIR, rel);
+  if (!fullPath.startsWith(PUBLIC_DIR)) {
+    return new Response("Forbidden", { status: 403 });
+  }
+  if (!existsSync(fullPath)) return null;
+  const ext = fullPath.slice(fullPath.lastIndexOf("."));
+  const contentType = MIME_TYPES[ext] || "application/octet-stream";
+  const cacheControl =
+    rel === "sw.js" || rel === "index.html" ? "no-cache" : "public, max-age=300";
+  return new Response(Bun.file(fullPath), {
+    headers: {
+      "Content-Type": contentType,
+      "Cache-Control": cacheControl,
+    },
+  });
+}
+
+export function createServer(dbPath?: string) {
+  const db = new StateDB(dbPath);
+  db.recoverStaleRuns();
+  const runner = new TurnRunner(db);
+  const creatingSandboxes = new Map<
+    string,
+    { agent: AgentType; model: string | null; repoName: string | null; cloneMode: boolean; createdAt: number }
+  >();
+
+  async function resolveWorkingDir(name: string): Promise<string> {
+    const rec = db.getSandbox(name);
+    if (rec?.working_dir) return rec.working_dir;
+    const live = await listLiveSandboxes();
+    const match = live.find((s) => s.name === name);
+    if (match?.effective_working_dir) {
+      db.upsertSandbox({ name, working_dir: match.effective_working_dir });
+      return match.effective_working_dir;
+    }
+    return "/home/agent/workspace";
+  }
+
+  async function buildSandboxList(): Promise<SandboxSummary[]> {
+    const liveList = await listLiveSandboxes();
+    const dbRecords = db.listSandboxes();
+    const dbMap = new Map(dbRecords.map((r) => [r.name, r]));
+    const seen = new Set<string>();
+    const results: SandboxSummary[] = [];
+
+    for (const [name, creating] of creatingSandboxes.entries()) {
+      seen.add(name);
+      results.push({
+        name,
+        vmStatus: "creating",
+        runStatus: "creating",
+        agent: creating.agent,
+        model: creating.model,
+        repoName: creating.repoName,
+        repoPath: null,
+        cloneMode: creating.cloneMode,
+        workingDir: "/home/agent/workspace",
+        lastPreview: "Starting sandbox microVM…",
+        lastActivityAt: creating.createdAt,
+        createdAt: creating.createdAt,
+        managed: true,
+      });
+    }
+
+    for (const live of liveList) {
+      if (seen.has(live.name)) continue;
+      seen.add(live.name);
+      const rec = dbMap.get(live.name);
+      const preview = db.getLastMessagePreview(live.name);
+      const busy = runner.isBusy(live.name);
+      const liveTs = live.last_used_at ? Date.parse(live.last_used_at) : 0;
+      const createdTs =
+        rec?.created_at ?? (live.created_at ? Date.parse(live.created_at) : Date.now());
+      const lastActivityAt = Math.max(
+        preview?.created_at ?? 0,
+        rec?.updated_at ?? 0,
+        Number.isFinite(liveTs) ? liveTs : 0,
+        createdTs
+      );
+
+      results.push({
+        name: live.name,
+        vmStatus: live.status || "unknown",
+        runStatus: busy ? "busy" : "idle",
+        agent: rec?.agent ?? "pi",
+        model: rec?.model ?? null,
+        repoName: rec?.repo_name ?? null,
+        repoPath: rec?.repo_path ?? null,
+        cloneMode: rec ? Boolean(rec.clone_mode) : true,
+        workingDir: live.effective_working_dir || rec?.working_dir || "/home/agent/workspace",
+        lastPreview: preview?.content?.slice(0, 140) ?? null,
+        lastActivityAt,
+        createdAt: createdTs,
+        managed: Boolean(rec),
+      });
+    }
+
+    results.sort((a, b) => {
+      if (a.runStatus === "busy" && b.runStatus !== "busy") return -1;
+      if (b.runStatus === "busy" && a.runStatus !== "busy") return 1;
+      return b.lastActivityAt - a.lastActivityAt;
+    });
+
+    return results;
+  }
+
+  async function handleRequest(req: Request): Promise<Response> {
+    const url = new URL(req.url);
+    const { pathname } = url;
+    const method = req.method;
+
+    try {
+      // Health check
+      if (pathname === "/api/health" && method === "GET") {
+        return json({ ok: true, time: Date.now() });
+      }
+
+      // List ~/code repos
+      if (pathname === "/api/repos" && method === "GET") {
+        const repos = await listCodeRepos();
+        return json({ repos });
+      }
+
+      // List sandboxes
+      if (pathname === "/api/sandboxes" && method === "GET") {
+        const sandboxes = await buildSandboxList();
+        return json({ sandboxes });
+      }
+
+      // Create sandbox
+      if (pathname === "/api/sandboxes" && method === "POST") {
+        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        const repoPath =
+          typeof body.repoPath === "string" && body.repoPath.trim() ? body.repoPath.trim() : null;
+        const repoName = repoPath ? basename(repoPath) : null;
+        const rawName = typeof body.name === "string" && body.name.trim()
+          ? body.name.trim()
+          : generateSandboxName(repoName);
+        const name = assertValidSandboxName(rawName);
+        const cloneMode = body.cloneMode !== false;
+        const agent = parseAgent(body.agent, "pi");
+        const model =
+          typeof body.model === "string" && body.model.trim()
+            ? body.model.trim()
+            : getAdapter(agent).defaultModel;
+
+        if (creatingSandboxes.has(name)) {
+          return errorJson(`Sandbox '${name}' is already being created`, 409);
+        }
+
+        creatingSandboxes.set(name, {
+          agent,
+          model,
+          repoName,
+          cloneMode,
+          createdAt: Date.now(),
+        });
+
+        try {
+          const out = await createSandboxHost({ name, repoPath, cloneMode });
+          const live = await listLiveSandboxes();
+          const match = live.find((s) => s.name === name);
+          const workingDir = match?.effective_working_dir || "/home/agent/workspace";
+
+          const record = db.upsertSandbox({
+            name,
+            repo_path: repoPath,
+            repo_name: repoName,
+            clone_mode: cloneMode,
+            agent,
+            model,
+            working_dir: workingDir,
+          });
+          if (out.stdout.trim()) {
+            runner.log(name, "system", out.stdout.trim());
+          }
+          return json({ sandbox: record }, 201);
+        } finally {
+          creatingSandboxes.delete(name);
+        }
+      }
+
+      // Per-sandbox routes: /api/sandboxes/:name[/subresource]
+      const sbxMatch = pathname.match(/^\/api\/sandboxes\/([^/]+)(?:\/([^/]+))?$/);
+      if (sbxMatch) {
+        const name = assertValidSandboxName(decodeURIComponent(sbxMatch[1]));
+        const sub = sbxMatch[2] || "";
+
+        // PATCH /api/sandboxes/:name (switch agent/model)
+        if (!sub && method === "PATCH") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const workingDir = await resolveWorkingDir(name);
+          if (!db.getSandbox(name)) {
+            db.upsertSandbox({ name, working_dir: workingDir });
+          }
+          const patch: Parameters<StateDB["updateSandboxSettings"]>[1] = {};
+          if (body.agent !== undefined) {
+            patch.agent = parseAgent(body.agent, "pi");
+          }
+          if (body.model !== undefined) {
+            patch.model =
+              typeof body.model === "string" && body.model.trim() ? body.model.trim() : null;
+          }
+          const updated = db.updateSandboxSettings(name, patch);
+          return json({ sandbox: updated });
+        }
+
+        // DELETE /api/sandboxes/:name
+        if (!sub && method === "DELETE") {
+          if (runner.isBusy(name)) {
+            await runner.cancelTurn(name);
+          }
+          await destroySandboxHost(name);
+          db.deleteSandbox(name);
+          return json({ ok: true, name });
+        }
+
+        // GET /api/sandboxes/:name/messages
+        if (sub === "messages" && method === "GET") {
+          const workingDir = await resolveWorkingDir(name);
+          let record = db.getSandbox(name);
+          if (!record) {
+            record = db.upsertSandbox({ name, working_dir: workingDir });
+          }
+          const messages = db.listMessages(name);
+          const active = runner.getActiveRunSnapshot(name);
+          // Overlay live in-memory streaming buffer if active
+          const mergedMessages = active?.message
+            ? messages.map((m) => (m.id === active.message!.id ? active.message! : m))
+            : messages;
+          return json({
+            sandbox: record,
+            busy: Boolean(active),
+            activeRunId: active?.runId ?? null,
+            messages: mergedMessages,
+          });
+        }
+
+        // POST /api/sandboxes/:name/messages
+        if (sub === "messages" && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+          if (!prompt) {
+            return errorJson("Prompt is required", 400);
+          }
+          const workingDir = await resolveWorkingDir(name);
+          const agent = body.agent ? parseAgent(body.agent) : undefined;
+          const model =
+            body.model !== undefined
+              ? typeof body.model === "string" && body.model.trim()
+                ? body.model.trim()
+                : null
+              : undefined;
+
+          if (agent !== undefined || model !== undefined) {
+            if (!db.getSandbox(name)) {
+              db.upsertSandbox({ name, working_dir: workingDir, agent, model });
+            } else {
+              db.updateSandboxSettings(name, { agent, model });
+            }
+          }
+
+          const started = await runner.startTurn({
+            sandboxName: name,
+            prompt,
+            agent,
+            model,
+            workingDir,
+          });
+          return json(started, 202);
+        }
+
+        // POST /api/sandboxes/:name/cancel
+        if (sub === "cancel" && method === "POST") {
+          const cancelled = await runner.cancelTurn(name);
+          return json({ ok: true, cancelled });
+        }
+
+        // GET /api/sandboxes/:name/stream (SSE)
+        if (sub === "stream" && method === "GET") {
+          const encoder = new TextEncoder();
+          let cleanup: (() => void) | null = null;
+
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: string, data: unknown) => {
+                try {
+                  controller.enqueue(
+                    encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+                  );
+                } catch {
+                  // stream already closed
+                }
+              };
+
+              // Immediate snapshot so reconnecting clients catch up seamlessly
+              const active = runner.getActiveRunSnapshot(name);
+              send("snapshot", {
+                busy: Boolean(active),
+                activeRunId: active?.runId ?? null,
+                message: active?.message ?? null,
+              });
+
+              const unsub = runner.subscribe(name, (evt) => {
+                send(evt.event, evt.data);
+              });
+
+              const ping = setInterval(() => {
+                try {
+                  controller.enqueue(encoder.encode(": ping\n\n"));
+                } catch {
+                  clearInterval(ping);
+                }
+              }, 15_000);
+
+              cleanup = () => {
+                clearInterval(ping);
+                unsub();
+              };
+            },
+            cancel() {
+              cleanup?.();
+            },
+          });
+
+          return new Response(stream, {
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache, no-transform",
+              Connection: "keep-alive",
+              "X-Accel-Buffering": "no",
+            },
+          });
+        }
+
+        // GET /api/sandboxes/:name/diff
+        if (sub === "diff" && method === "GET") {
+          const workingDir = await resolveWorkingDir(name);
+          const diff = await getSandboxDiff(name, workingDir);
+          const rec = db.getSandbox(name);
+          let repoPath = rec?.repo_path ?? null;
+          let cloneMode = rec ? Boolean(rec.clone_mode) : false;
+
+          if (!repoPath) {
+            const inspected = await inspectSandbox(name);
+            if (inspected.cloneSource) {
+              repoPath = inspected.cloneSource;
+              cloneMode = true;
+              if (rec) {
+                db.updateSandboxSettings(name, {
+                  repo_path: repoPath,
+                  repo_name: basename(repoPath),
+                  clone_mode: true,
+                });
+              }
+            }
+          }
+
+          return json({
+            ...diff,
+            canFetch: Boolean(cloneMode && repoPath),
+            repoPath,
+            remoteName: `sandbox-${name}`,
+          });
+        }
+
+        // POST /api/sandboxes/:name/fetch
+        if (sub === "fetch" && method === "POST") {
+          const rec = db.getSandbox(name);
+          let repoPath = rec?.repo_path ?? null;
+          if (!repoPath) {
+            const inspected = await inspectSandbox(name);
+            repoPath = inspected.cloneSource || inspected.workspace;
+          }
+          if (!repoPath) {
+            return errorJson(
+              "No host repository associated with this sandbox (was it created without a repo?)",
+              400
+            );
+          }
+          const result = await fetchCloneToHost(name, repoPath);
+          runner.log(name, "system", `git fetch ${result.remote}: ${result.output}`);
+          return json({ ok: true, ...result });
+        }
+
+        // GET /api/sandboxes/:name/logs
+        if (sub === "logs" && method === "GET") {
+          const limit = Math.min(Number(url.searchParams.get("limit") || 250), 500);
+          const logs = db.listLogs(name, limit);
+          return json({ logs });
+        }
+
+        // POST /api/sandboxes/:name/exec (quick one-off command from Logs drawer)
+        if (sub === "exec" && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const command = typeof body.command === "string" ? body.command.trim() : "";
+          if (!command) return errorJson("Command is required", 400);
+          const workingDir = await resolveWorkingDir(name);
+          runner.log(name, "cmd", `$ ${command}`);
+          const res = await runSandboxShell(name, workingDir, command);
+          for (const line of res.stdout.split("\n")) {
+            if (line) runner.log(name, "stdout", line);
+          }
+          for (const line of res.stderr.split("\n")) {
+            if (line) runner.log(name, "stderr", line);
+          }
+          runner.log(name, "system", `(exit ${res.exitCode})`);
+          return json(res);
+        }
+      }
+
+      // Static PWA files
+      if (method === "GET" || method === "HEAD") {
+        const staticResp = serveStatic(pathname);
+        if (staticResp) return staticResp;
+        // SPA fallback for client routes
+        if (!pathname.startsWith("/api/")) {
+          const indexResp = serveStatic("/index.html");
+          if (indexResp) return indexResp;
+        }
+      }
+
+      return errorJson("Not found", 404);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = msg.includes("already running") ? 409 : 400;
+      return errorJson(msg, status);
+    }
+  }
+
+  return { db, runner, handleRequest };
+}
+
+if (import.meta.main) {
+  const { handleRequest } = createServer();
+  const server = Bun.serve({
+    hostname: HOST,
+    port: PORT,
+    idleTimeout: 255, // Keep SSE streams open cleanly
+    fetch: handleRequest,
+  });
+  console.log(`sbx-web listening on http://${server.hostname}:${server.port}`);
+}

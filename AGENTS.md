@@ -20,6 +20,8 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
   * `agy` (`https://antigravity.google/cli/install.sh` → `/usr/local/bin/agy`)
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)
 * `sbx-rex` — Host lifecycle wrapper (`up`, `open`, `keepalive`, `down`).
+* `sbx-web` — Host wrapper for the mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `install-launchd`).
+* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,sbx,runner}.ts`, `web/src/adapters/{pi,omp,agy}.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db`.
 * `README.md` — Short operator quick-reference.
 
 ## Host Prerequisites & Current State
@@ -38,10 +40,17 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
 5. **30s VM auto-stop & Mac sleep:** `sandboxd` auto-stops a microVM 30s after the last `sbx`/`ssh` session disconnects, and this MacBook has aggressive idle sleep. `sbx-rex up` starts a detached `caffeinate -s sbx exec --no-progress <name> sleep infinity` (PID in `~/.cache/sbx-rex/<name>.pid`); `sbx-rex down` tears it down.
 6. **Rex CLI syntax:** Use `rex version` (not `--version`), `rex hosts remove` (not `rm`), and `jq '.sessions[0]'` for `rex ls --json` (returns an object, not a bare array).
 7. **Non-interactive CLI checks:** Commands like `omp --list-models` may hang/open TUI without stdin; always guard smoke tests with `timeout` and `< /dev/null`.
+8. **`agy` print flag syntax:** `agy -p` consumes the next token as its prompt value (`-p="$PROMPT"`), so flags like `--dangerously-skip-permissions` and `--output-format stream-json` must come before `-p="$PROMPT"`.
 
 ## Common Verification Commands
 
 ```bash
+# Run web adapter/server unit tests
+cd web && bun test
+
+# Start/check/stop the mobile web chat PWA
+./sbx-web start && ./sbx-web status && ./sbx-web stop
+
 # Create/test a sandbox from the local kit
 ./sbx-rex up test-box
 

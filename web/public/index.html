@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#0b0f17" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="sbx" />
+  <title>sbx — Sandbox Chat</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div id="app" class="app">
+    <!-- HOME VIEW: SANDBOX LIST -->
+    <section id="view-home" class="view active" aria-label="Sandboxes">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="brand-dot"></span>
+          <h1 class="topbar-title">sbx</h1>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-refresh-list" class="icon-btn" title="Refresh" aria-label="Refresh">↻</button>
+          <button id="btn-new-sandbox" class="btn btn-primary btn-sm">+ New</button>
+        </div>
+      </header>
+      <main id="sandbox-list" class="scroll-body list-body"></main>
+    </section>
+
+    <!-- CHAT VIEW -->
+    <section id="view-chat" class="view" aria-label="Chat">
+      <header class="topbar">
+        <div class="topbar-left min-w-0">
+          <button id="btn-back" class="icon-btn" title="Back" aria-label="Back">←</button>
+          <div class="chat-header-meta min-w-0">
+            <div class="chat-title-row">
+              <span id="chat-status-dot" class="status-dot idle"></span>
+              <h2 id="chat-title" class="topbar-title truncate">sandbox</h2>
+            </div>
+            <div id="chat-subtitle" class="topbar-subtitle truncate">pi</div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-open-diff" class="btn btn-ghost btn-sm">Diff</button>
+          <button id="btn-open-logs" class="btn btn-ghost btn-sm">Logs</button>
+          <button id="btn-open-menu" class="icon-btn" title="Sandbox settings" aria-label="Menu">⋯</button>
+        </div>
+      </header>
+
+      <main id="chat-messages" class="scroll-body chat-body"></main>
+
+      <footer class="composer-wrap">
+        <div id="chat-banner" class="banner hidden"></div>
+        <form id="chat-form" class="composer">
+          <textarea
+            id="chat-input"
+            rows="1"
+            placeholder="Message agent…"
+            autocomplete="off"
+            autocapitalize="sentences"
+            spellcheck="true"
+          ></textarea>
+          <button id="btn-send" type="submit" class="btn btn-primary send-btn" aria-label="Send">↑</button>
+          <button id="btn-stop" type="button" class="btn btn-danger send-btn hidden" aria-label="Stop">■</button>
+        </form>
+      </footer>
+    </section>
+
+    <!-- NEW SANDBOX SHEET -->
+    <div id="modal-new" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-new-title">
+      <div class="modal-backdrop" data-close="modal-new"></div>
+      <div class="sheet">
+        <div class="sheet-header">
+          <h3 id="modal-new-title">New Sandbox</h3>
+          <button class="icon-btn" data-close="modal-new" aria-label="Close">✕</button>
+        </div>
+        <form id="form-new-sandbox" class="sheet-body form-stack">
+          <label class="field">
+            <span class="field-label">Repository</span>
+            <select id="new-repo" name="repoPath"></select>
+          </label>
+
+          <div id="new-mode-wrap" class="field">
+            <span class="field-label">Workspace Mode</span>
+            <div class="segmented" role="radiogroup">
+              <button type="button" class="seg-btn active" data-clone="true">--clone (isolated)</button>
+              <button type="button" class="seg-btn" data-clone="false">Bind mount</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Sandbox Name <span class="muted">(optional)</span></span>
+            <input id="new-name" name="name" type="text" placeholder="Auto-generated if blank" autocomplete="off" autocapitalize="none" spellcheck="false" />
+          </label>
+
+          <div class="field">
+            <span class="field-label">Agent</span>
+            <div id="new-agent-seg" class="segmented" role="radiogroup">
+              <button type="button" class="seg-btn active" data-agent="pi">pi</button>
+              <button type="button" class="seg-btn" data-agent="omp">omp</button>
+              <button type="button" class="seg-btn" data-agent="agy">agy</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Model <span class="muted">(optional)</span></span>
+            <input id="new-model" name="model" type="text" placeholder="deepseek/deepseek-flash" autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <div class="chip-row">
+              <button type="button" class="chip" data-model-target="new-model" data-model-val="deepseek/deepseek-flash">deepseek-flash</button>
+              <button type="button" class="chip" data-model-target="new-model" data-model-val="deepseek/deepseek-v4-pro">deepseek-v4-pro</button>
+              <button type="button" class="chip" data-model-target="new-model" data-model-val="">default</button>
+            </div>
+          </label>
+
+          <div id="new-error" class="form-error hidden"></div>
+
+          <button id="btn-create-submit" type="submit" class="btn btn-primary btn-block">Create Sandbox</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- DIFF DRAWER -->
+    <div id="drawer-diff" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-diff-title">
+      <div class="modal-backdrop" data-close="drawer-diff"></div>
+      <div class="sheet sheet-tall">
+        <div class="sheet-header">
+          <div class="min-w-0">
+            <h3 id="drawer-diff-title">Diff &amp; Git</h3>
+            <div id="diff-meta" class="topbar-subtitle truncate"></div>
+          </div>
+          <div class="topbar-actions">
+            <button id="btn-fetch-mac" class="btn btn-primary btn-sm hidden">Fetch to Mac</button>
+            <button id="btn-refresh-diff" class="icon-btn" title="Refresh diff" aria-label="Refresh diff">↻</button>
+            <button class="icon-btn" data-close="drawer-diff" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="diff-body" class="sheet-body scroll-body"></div>
+      </div>
+    </div>
+
+    <!-- LOGS DRAWER -->
+    <div id="drawer-logs" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-logs-title">
+      <div class="modal-backdrop" data-close="drawer-logs"></div>
+      <div class="sheet sheet-tall">
+        <div class="sheet-header">
+          <h3 id="drawer-logs-title">Logs &amp; Shell</h3>
+          <div class="topbar-actions">
+            <label class="toggle-inline">
+              <input id="logs-hide-json" type="checkbox" checked />
+              <span>Compact</span>
+            </label>
+            <button id="btn-refresh-logs" class="icon-btn" title="Refresh logs" aria-label="Refresh logs">↻</button>
+            <button class="icon-btn" data-close="drawer-logs" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="logs-body" class="sheet-body scroll-body logs-list"></div>
+        <form id="form-quick-exec" class="sheet-footer composer">
+          <input id="exec-input" type="text" placeholder="$ quick shell command…" autocomplete="off" autocapitalize="none" spellcheck="false" />
+          <button id="btn-exec-run" type="submit" class="btn btn-primary btn-sm">Run</button>
+        </form>
+      </div>
+    </div>
+
+    <!-- SANDBOX MENU SHEET -->
+    <div id="modal-menu" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-menu-title">
+      <div class="modal-backdrop" data-close="modal-menu"></div>
+      <div class="sheet">
+        <div class="sheet-header">
+          <h3 id="modal-menu-title">Sandbox Settings</h3>
+          <button class="icon-btn" data-close="modal-menu" aria-label="Close">✕</button>
+        </div>
+        <div class="sheet-body form-stack">
+          <div class="field">
+            <span class="field-label">Active Agent</span>
+            <div id="menu-agent-seg" class="segmented" role="radiogroup">
+              <button type="button" class="seg-btn" data-agent="pi">pi</button>
+              <button type="button" class="seg-btn" data-agent="omp">omp</button>
+              <button type="button" class="seg-btn" data-agent="agy">agy</button>
+            </div>
+          </div>
+
+          <label class="field">
+            <span class="field-label">Model</span>
+            <input id="menu-model" type="text" placeholder="Default for agent" autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <div class="chip-row">
+              <button type="button" class="chip" data-model-target="menu-model" data-model-val="deepseek/deepseek-flash">deepseek-flash</button>
+              <button type="button" class="chip" data-model-target="menu-model" data-model-val="deepseek/deepseek-v4-pro">deepseek-v4-pro</button>
+              <button type="button" class="chip" data-model-target="menu-model" data-model-val="">default</button>
+            </div>
+          </label>
+
+          <button id="btn-save-settings" type="button" class="btn btn-primary btn-block">Save Agent Settings</button>
+
+          <div class="divider"></div>
+
+          <div class="danger-zone">
+            <p class="muted small">Stops keepalive, removes the microVM and Rex host entry, and deletes local chat history for this sandbox.</p>
+            <button id="btn-delete-sandbox" type="button" class="btn btn-danger btn-block">Delete Sandbox</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

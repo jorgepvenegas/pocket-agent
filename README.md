@@ -1,8 +1,31 @@
-# Unified Agent Sandbox (`sbx` + Rex + Tailscale)
+# Unified Agent Sandbox (`sbx` + Rex + Mobile Web PWA)
 
-Local v3 Docker Sandbox kit ([agents.yaml](agents/agents.yaml) + [agents.dockerfile](agents/agents.dockerfile)) on `docker.io/sbx/shell:latest` with latest Node (`node:trixie-slim`), **`agy`**, **`omp`**, **`pi`**, and **Rex Server** (`--channel preview`).
+Local v3 Docker Sandbox kit ([agents.yaml](agents/agents.yaml) + [agents.dockerfile](agents/agents.dockerfile)) on `docker.io/sbx/shell:latest` with latest Node (`node:trixie-slim`), **`agy`**, **`omp`**, **`pi`**, and **Rex Server** (`--channel preview`), plus a phone-first **PWA web chat UI** ([web/](web/)) hosted on this MacBook.
 
-## Workflow
+## Mobile Web Chat PWA (`./sbx-web`)
+
+Control `sbx` sandboxes from your iPhone (Home Screen PWA) or browser without typing CLI commands:
+
+```bash
+# Start the local Bun server on http://127.0.0.1:4321
+./sbx-web start
+
+# Expose privately to your Tailnet over HTTPS (requires macOS Tailscale app / tailscale up)
+./sbx-web serve on
+./sbx-web status
+
+# Optional: keep sbx-web running automatically across logins/reboots
+./sbx-web install-launchd
+```
+
+Open the Tailscale HTTPS URL in iPhone Safari → **Share → Add to Home Screen**.
+
+* **Create sandboxes** from `~/code` repos (`--clone` or bind mount) or empty workspaces, choosing **`pi`**, **`omp`**, or **`agy`**.
+* **Disconnect-safe streaming:** agent runs live on the MacBook and persist to `~/.cache/sbx-web/state.db`, so locking your phone never interrupts a turn.
+* **Diff & Git drawer:** inspect `git status`, commits ahead, colored unified `git diff`, and tap **Fetch to Mac** (`git fetch sandbox-<name>`) for `--clone` sandboxes.
+* **Logs & Shell drawer:** inspect raw stderr/logs or run quick one-off shell commands inside the sandbox.
+
+## CLI / Rex Workflow (`./sbx-rex`)
 
 ```bash
 # Spawn sandbox (private git clone recommended for unattended parallel runs)
@@ -21,5 +44,6 @@ git fetch sandbox-my-task
 
 ## Access Modes
 
+* **Mobile PWA (Tailscale Serve):** `./sbx-web start --serve` exposes the Bun PWA over HTTPS on your Tailnet (`tailscale serve`). Sandboxes stay off Tailscale and credentials stay host-side via `sbx secret`.
 * **Local (Rex for Mac):** connect directly to `ssh://<name>.sbx` via **Settings → Remote Hosts**, or run `rex -S <name> ls`.
-* **Remote (Tailscale via MacBook):** in Rex on iOS or another Mac, add **`https://pro-rex.tail76a656.ts.net`** (this Mac's built-in Rex Tailscale node—no Tailscale needed inside sandboxes). Any `./sbx-rex open <name>` session shows up there directly, and `caffeinate -s` keeps the Mac awake on AC power while a sandbox keepalive is active.
+* **Remote Terminal (Rex Tailscale):** in Rex on iOS or another Mac, add **`https://pro-rex.tail76a656.ts.net`** (this Mac's built-in Rex Tailscale node). Any `./sbx-rex open <name>` session shows up there directly, and `caffeinate -s` keeps the Mac awake on AC power while a sandbox keepalive is active.

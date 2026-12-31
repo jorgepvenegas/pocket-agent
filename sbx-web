@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WEB_DIR="$SCRIPT_DIR/web"
+CACHE_DIR="${HOME}/.cache/sbx-web"
+PID_FILE="$CACHE_DIR/server.pid"
+LOG_FILE="$CACHE_DIR/server.log"
+PLIST_LABEL="com.local.sbx-web"
+PLIST_PATH="${HOME}/Library/LaunchAgents/${PLIST_LABEL}.plist"
+PORT="${SBX_WEB_PORT:-4321}"
+HOST="${SBX_WEB_HOST:-127.0.0.1}"
+
+mkdir -p "$CACHE_DIR"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  ./sbx-web start [--serve]      Start sbx-web server in background (optionally enable tailscale serve)
+  ./sbx-web stop                 Stop background sbx-web server
+  ./sbx-web restart [--serve]    Restart background sbx-web server
+  ./sbx-web status               Show server and Tailscale Serve status
+  ./sbx-web logs                 Tail server logs
+  ./sbx-web serve [on|off|status] Manage tailscale serve HTTPS proxy -> http://127.0.0.1:4321
+  ./sbx-web install-launchd      Install and load LaunchAgent so sbx-web stays running automatically
+  ./sbx-web uninstall-launchd    Unload and remove the LaunchAgent
+EOF
+  exit 1
+}
+
+is_running() {
+  if [[ -f "$PID_FILE" ]]; then
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+find_bun() {
+  if command -v bun >/dev/null 2>&1; then
+    command -v bun
+    return 0
+  fi
+  for p in "$HOME/.asdf/shims/bun" "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun" "/usr/local/bin/bun"; do
+    if [[ -x "$p" ]]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  echo "Error: bun not found in PATH" >&2
+  exit 1
+}
+
+start_server() {
+  if is_running; then
+    echo "sbx-web is already running (pid $(cat "$PID_FILE")) at http://${HOST}:${PORT}"
+    return 0
+  fi
+
+  local bun_bin
+  bun_bin="$(find_bun)"
+  nohup env PORT="$PORT" HOST="$HOST" "$bun_bin" run "$WEB_DIR/src/server.ts" \
+    </dev/null >>"$LOG_FILE" 2>&1 &
+  echo $! > "$PID_FILE"
+
+  for _ in $(seq 1 25); do
+    if curl -fsS "http://${HOST}:${PORT}/api/health" >/dev/null 2>&1; then
+      echo "sbx-web running (pid $(cat "$PID_FILE")) at http://${HOST}:${PORT}"
+      return 0
+    fi
+    sleep 0.2
+  done
+
+  echo "sbx-web failed to start; check $LOG_FILE" >&2
+  exit 1
+}
+
+stop_server() {
+  if is_running; then
+    local pid
+    pid="$(cat "$PID_FILE")"
+    kill "$pid" 2>/dev/null || true
+    for _ in $(seq 1 15); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -9 "$pid" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    echo "sbx-web stopped"
+  else
+    rm -f "$PID_FILE"
+    echo "sbx-web is not running"
+  fi
+}
+
+tailscale_serve() {
+  local action="${1:-on}"
+  if ! command -v tailscale >/dev/null 2>&1; then
+    echo "tailscale CLI not found." >&2
+    exit 1
+  fi
+
+  case "$action" in
+    on)
+      local state
+      state="$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty' || true)"
+      if [[ "$state" != "Running" ]]; then
+        echo "Tailscale is not running (state: ${state:-unknown}). Start Tailscale / run 'tailscale up' first." >&2
+        exit 1
+      fi
+      tailscale serve --bg "http://${HOST}:${PORT}"
+      local dns
+      dns="$(tailscale status --json 2>/dev/null | jq -r '.Self.DNSName // empty' | sed 's/\.$//')"
+      echo "Tailscale Serve active -> https://${dns:-<your-tailnet-host>}"
+      ;;
+    off)
+      tailscale serve --https=443 off >/dev/null 2>&1 || tailscale serve reset >/dev/null 2>&1 || true
+      echo "Tailscale Serve disabled"
+      ;;
+    status)
+      tailscale serve status || true
+      ;;
+    *)
+      usage
+      ;;
+  esac
+}
+
+install_launchd() {
+  local bun_bin
+  bun_bin="$(find_bun)"
+  mkdir -p "${HOME}/Library/LaunchAgents"
+  cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${PLIST_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${bun_bin}</string>
+    <string>run</string>
+    <string>${WEB_DIR}/src/server.ts</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${WEB_DIR}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOST</key>
+    <string>${HOST}</string>
+    <key>PORT</key>
+    <string>${PORT}</string>
+    <key>PATH</key>
+    <string>${HOME}/.asdf/shims:${HOME}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${HOME}/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${LOG_FILE}</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_FILE}</string>
+</dict>
+</plist>
+EOF
+  stop_server >/dev/null 2>&1 || true
+  launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+  launchctl load -w "$PLIST_PATH"
+  echo "Installed LaunchAgent at $PLIST_PATH"
+}
+
+uninstall_launchd() {
+  if [[ -f "$PLIST_PATH" ]]; then
+    launchctl unload "$PLIST_PATH" >/dev/null 2>&1 || true
+    rm -f "$PLIST_PATH"
+    echo "Removed LaunchAgent $PLIST_PATH"
+  else
+    echo "LaunchAgent not installed"
+  fi
+}
+
+cmd="${1:-}"
+shift || usage
+
+case "$cmd" in
+  start)
+    serve_flag="0"
+    if [[ "${1:-}" == "--serve" ]]; then serve_flag="1"; fi
+    start_server
+    if [[ "$serve_flag" == "1" ]]; then tailscale_serve on; fi
+    ;;
+  stop)
+    stop_server
+    ;;
+  restart)
+    serve_flag="0"
+    if [[ "${1:-}" == "--serve" ]]; then serve_flag="1"; fi
+    stop_server
+    start_server
+    if [[ "$serve_flag" == "1" ]]; then tailscale_serve on; fi
+    ;;
+  status)
+    if is_running; then
+      echo "Server: running (pid $(cat "$PID_FILE")) at http://${HOST}:${PORT}"
+    elif curl -fsS "http://${HOST}:${PORT}/api/health" >/dev/null 2>&1; then
+      echo "Server: running (managed externally, e.g. launchd) at http://${HOST}:${PORT}"
+    else
+      echo "Server: stopped"
+    fi
+    if command -v tailscale >/dev/null 2>&1; then
+      echo "Tailscale Serve:"
+      tailscale serve status 2>&1 || true
+    fi
+    ;;
+  logs)
+    touch "$LOG_FILE"
+    tail -n 100 -f "$LOG_FILE"
+    ;;
+  serve)
+    tailscale_serve "${1:-on}"
+    ;;
+  install-launchd)
+    install_launchd
+    ;;
+  uninstall-launchd)
+    uninstall_launchd
+    ;;
+  *)
+    usage
+    ;;
+esac

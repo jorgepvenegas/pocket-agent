@@ -1,0 +1,498 @@
+import { getAdapter, type NormalizedEvent } from "./adapters/index.ts";
+import type { StateDB } from "./db.ts";
+import { cancelRemoteRun, sshBaseArgs } from "./sbx.ts";
+import type { AgentType, LogEntry, MessageRecord, ToolCallItem } from "./types.ts";
+
+export interface StreamEvent {
+  event: string;
+  data: unknown;
+}
+
+type Subscriber = (evt: StreamEvent) => void;
+
+interface ActiveRun {
+  runId: string;
+  sandboxName: string;
+  agent: AgentType;
+  model: string | null;
+  assistantMessageId: number;
+  proc: ReturnType<typeof Bun.spawn>;
+  cancelled: boolean;
+  content: string;
+  thinking: string;
+  toolCalls: ToolCallItem[];
+}
+
+export class TurnRunner {
+  private readonly activeRuns = new Map<string, ActiveRun>();
+  private readonly subscribers = new Map<string, Set<Subscriber>>();
+
+  constructor(private readonly db: StateDB) {}
+
+  isBusy(sandboxName: string): boolean {
+    return this.activeRuns.has(sandboxName);
+  }
+
+  getActiveRunSnapshot(sandboxName: string): {
+    runId: string;
+    agent: AgentType;
+    model: string | null;
+    message: MessageRecord | null;
+  } | null {
+    const active = this.activeRuns.get(sandboxName);
+    if (!active) return null;
+    const base = this.db.getMessage(active.assistantMessageId);
+    const message: MessageRecord | null = base
+      ? {
+          ...base,
+          content: active.content,
+          thinking: active.thinking,
+          tool_calls: active.toolCalls,
+        }
+      : null;
+    return {
+      runId: active.runId,
+      agent: active.agent,
+      model: active.model,
+      message,
+    };
+  }
+
+  subscribe(sandboxName: string, fn: Subscriber): () => void {
+    let set = this.subscribers.get(sandboxName);
+    if (!set) {
+      set = new Set();
+      this.subscribers.set(sandboxName, set);
+    }
+    set.add(fn);
+    return () => {
+      set?.delete(fn);
+      if (set && set.size === 0) {
+        this.subscribers.delete(sandboxName);
+      }
+    };
+  }
+
+  publish(sandboxName: string, event: string, data: unknown): void {
+    const set = this.subscribers.get(sandboxName);
+    if (!set) return;
+    for (const fn of set) {
+      try {
+        fn({ event, data });
+      } catch {
+        // ignore broken subscriber
+      }
+    }
+  }
+
+  log(
+    sandboxName: string,
+    stream: LogEntry["stream"],
+    line: string,
+    runId: string | null = null
+  ): LogEntry {
+    const entry = this.db.appendLog(sandboxName, stream, line, runId);
+    this.publish(sandboxName, "log", entry);
+    return entry;
+  }
+
+  async startTurn(opts: {
+    sandboxName: string;
+    prompt: string;
+    agent?: AgentType;
+    model?: string | null;
+    workingDir: string;
+  }): Promise<{
+    runId: string;
+    userMessage: MessageRecord;
+    assistantMessage: MessageRecord;
+  }> {
+    if (this.activeRuns.has(opts.sandboxName)) {
+      throw new Error("A turn is already running in this sandbox. Cancel it or wait for it to finish.");
+    }
+
+    const record = this.db.getSandbox(opts.sandboxName) ??
+      this.db.upsertSandbox({
+        name: opts.sandboxName,
+        agent: opts.agent ?? "pi",
+        model: opts.model ?? null,
+        working_dir: opts.workingDir,
+      });
+
+    const agent: AgentType = opts.agent ?? record.agent ?? "pi";
+    const adapter = getAdapter(agent);
+    const model =
+      opts.model !== undefined
+        ? opts.model
+        : record.model !== null
+          ? record.model
+          : adapter.defaultModel;
+
+    const existingSessionId = this.db.getSessionId(record, agent);
+    const runId = crypto.randomUUID();
+    const spec = adapter.buildCommand({
+      sessionId: existingSessionId,
+      model,
+      workingDir: opts.workingDir || record.working_dir || "/home/agent/workspace",
+      runId,
+    });
+
+    if (spec.sessionId && spec.sessionId !== existingSessionId) {
+      this.db.setSessionId(opts.sandboxName, agent, spec.sessionId);
+    }
+
+    const userMessage = this.db.createMessage({
+      sandbox_name: opts.sandboxName,
+      run_id: runId,
+      role: "user",
+      agent,
+      model,
+      content: opts.prompt,
+      status: "done",
+    });
+
+    const assistantMessage = this.db.createMessage({
+      sandbox_name: opts.sandboxName,
+      run_id: runId,
+      role: "assistant",
+      agent,
+      model,
+      content: "",
+      thinking: "",
+      tool_calls: [],
+      status: "streaming",
+    });
+
+    this.db.createRun({
+      id: runId,
+      sandbox_name: opts.sandboxName,
+      agent,
+      model,
+      prompt: opts.prompt,
+      assistant_message_id: assistantMessage.id,
+    });
+
+    const proc = Bun.spawn(
+      [...sshBaseArgs(opts.sandboxName), "bash", "-lc", spec.remoteScript],
+      {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      }
+    );
+
+    if (proc.stdin) {
+      proc.stdin.write(opts.prompt);
+      proc.stdin.end();
+    }
+
+    const active: ActiveRun = {
+      runId,
+      sandboxName: opts.sandboxName,
+      agent,
+      model,
+      assistantMessageId: assistantMessage.id,
+      proc,
+      cancelled: false,
+      content: "",
+      thinking: "",
+      toolCalls: [],
+    };
+    this.activeRuns.set(opts.sandboxName, active);
+
+    this.log(
+      opts.sandboxName,
+      "system",
+      `Started ${agent}${model ? ` (${model})` : ""} turn ${runId.slice(0, 8)}`,
+      runId
+    );
+    this.publish(opts.sandboxName, "run_start", {
+      runId,
+      userMessage,
+      assistantMessage,
+    });
+
+    // Run stream consumption detached from the HTTP request lifecycle
+    void this.consumeRun(active, adapter.createParser());
+
+    return { runId, userMessage, assistantMessage };
+  }
+
+  async cancelTurn(sandboxName: string): Promise<boolean> {
+    const active = this.activeRuns.get(sandboxName);
+    if (!active) return false;
+    active.cancelled = true;
+    this.log(sandboxName, "system", `Cancelling turn ${active.runId.slice(0, 8)}...`, active.runId);
+
+    // Send SIGINT to remote agent process via PID file, then kill local ssh
+    await cancelRemoteRun(sandboxName, active.runId);
+    try {
+      active.proc.kill("SIGINT");
+    } catch {
+      // ignore
+    }
+    setTimeout(() => {
+      try {
+        active.proc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }, 800);
+    return true;
+  }
+
+  private async consumeRun(
+    active: ActiveRun,
+    parser: { parseLine(line: string): NormalizedEvent[] }
+  ): Promise<void> {
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let errorMessage: string | null = null;
+    const stderrTail: string[] = [];
+
+    const flushToDb = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      this.db.updateMessage(active.assistantMessageId, {
+        content: active.content,
+        thinking: active.thinking,
+        tool_calls: active.toolCalls,
+      });
+    };
+
+    const scheduleFlush = () => {
+      if (!flushTimer) {
+        flushTimer = setTimeout(flushToDb, 150);
+      }
+    };
+
+    const applyEvent = (evt: NormalizedEvent) => {
+      switch (evt.type) {
+        case "session":
+          this.db.setSessionId(active.sandboxName, active.agent, evt.sessionId);
+          break;
+        case "thinking_delta":
+          active.thinking += evt.delta;
+          scheduleFlush();
+          this.publish(active.sandboxName, "thinking_delta", {
+            runId: active.runId,
+            messageId: active.assistantMessageId,
+            delta: evt.delta,
+          });
+          break;
+        case "text_delta":
+          active.content += evt.delta;
+          scheduleFlush();
+          this.publish(active.sandboxName, "text_delta", {
+            runId: active.runId,
+            messageId: active.assistantMessageId,
+            delta: evt.delta,
+          });
+          break;
+        case "tool_start": {
+          const item: ToolCallItem = {
+            id: evt.id,
+            name: evt.name,
+            args: evt.args,
+            output: "",
+            status: "running",
+          };
+          const idx = active.toolCalls.findIndex((t) => t.id === evt.id);
+          if (idx >= 0) active.toolCalls[idx] = item;
+          else active.toolCalls.push(item);
+          flushToDb();
+          this.publish(active.sandboxName, "tool_start", {
+            runId: active.runId,
+            messageId: active.assistantMessageId,
+            tool: item,
+          });
+          break;
+        }
+        case "tool_update": {
+          const existing = active.toolCalls.find((t) => t.id === evt.id);
+          if (existing) {
+            existing.output = evt.output;
+            scheduleFlush();
+            this.publish(active.sandboxName, "tool_update", {
+              runId: active.runId,
+              messageId: active.assistantMessageId,
+              tool: existing,
+            });
+          }
+          break;
+        }
+        case "tool_end": {
+          let existing = active.toolCalls.find((t) => t.id === evt.id);
+          if (!existing) {
+            existing = {
+              id: evt.id,
+              name: evt.name,
+              args: {},
+              output: evt.output,
+              status: evt.isError ? "error" : "done",
+              durationMs: evt.durationMs,
+            };
+            active.toolCalls.push(existing);
+          } else {
+            existing.output = evt.output || existing.output;
+            existing.status = evt.isError ? "error" : "done";
+            if (evt.durationMs !== undefined) existing.durationMs = evt.durationMs;
+          }
+          flushToDb();
+          this.publish(active.sandboxName, "tool_end", {
+            runId: active.runId,
+            messageId: active.assistantMessageId,
+            tool: existing,
+          });
+          break;
+        }
+        case "done":
+          if (evt.sessionId) {
+            this.db.setSessionId(active.sandboxName, active.agent, evt.sessionId);
+          }
+          if (evt.finalText && !active.content) {
+            active.content = evt.finalText;
+            this.publish(active.sandboxName, "text_delta", {
+              runId: active.runId,
+              messageId: active.assistantMessageId,
+              delta: evt.finalText,
+            });
+          }
+          flushToDb();
+          break;
+        case "error":
+          errorMessage = evt.message;
+          break;
+      }
+    };
+
+    const readStreamLines = async (
+      stream: ReadableStream<Uint8Array> | null,
+      onLine: (line: string) => void
+    ) => {
+      if (!stream) return;
+      const reader = stream.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let idx = buf.indexOf("\n");
+          while (idx !== -1) {
+            const line = buf.slice(0, idx).replace(/\r$/, "");
+            buf = buf.slice(idx + 1);
+            if (line.length > 0) onLine(line);
+            idx = buf.indexOf("\n");
+          }
+        }
+        buf += decoder.decode();
+        const rest = buf.replace(/\r$/, "");
+        if (rest.length > 0) onLine(rest);
+      } finally {
+        reader.releaseLock();
+      }
+    };
+
+    try {
+      await Promise.all([
+        readStreamLines(active.proc.stdout as ReadableStream<Uint8Array>, (line) => {
+          this.log(active.sandboxName, "stdout", line, active.runId);
+          for (const evt of parser.parseLine(line)) {
+            applyEvent(evt);
+          }
+        }),
+        readStreamLines(active.proc.stderr as ReadableStream<Uint8Array>, (line) => {
+          this.log(active.sandboxName, "stderr", line, active.runId);
+          stderrTail.push(line);
+          if (stderrTail.length > 20) stderrTail.shift();
+        }),
+      ]);
+
+      const exitCode = await active.proc.exited;
+
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+
+      // Close any lingering running tools
+      for (const tool of active.toolCalls) {
+        if (tool.status === "running") {
+          tool.status = active.cancelled ? "error" : "done";
+        }
+      }
+
+      let finalStatus: "done" | "error" | "cancelled" = "done";
+      if (active.cancelled) {
+        finalStatus = "cancelled";
+        errorMessage = errorMessage || "Turn stopped by user";
+      } else if (errorMessage) {
+        finalStatus = "error";
+      } else if (exitCode !== 0 && !active.content) {
+        finalStatus = "error";
+        errorMessage =
+          stderrTail.slice(-5).join("\n").trim() ||
+          `${active.agent} exited with code ${exitCode}`;
+      } else if (exitCode !== 0) {
+        // Partial output produced before non-zero exit
+        finalStatus = "error";
+        errorMessage =
+          stderrTail.slice(-3).join("\n").trim() ||
+          `${active.agent} exited with code ${exitCode}`;
+      }
+
+      this.db.updateMessage(active.assistantMessageId, {
+        content: active.content,
+        thinking: active.thinking,
+        tool_calls: active.toolCalls,
+        status: finalStatus,
+        error: errorMessage,
+      });
+      this.db.finishRun(active.runId, {
+        status: finalStatus,
+        exit_code: exitCode,
+        error: errorMessage,
+      });
+
+      this.log(
+        active.sandboxName,
+        "system",
+        `Turn ${active.runId.slice(0, 8)} finished (${finalStatus}, exit ${exitCode})`,
+        active.runId
+      );
+
+      const finalMessage = this.db.getMessage(active.assistantMessageId);
+      this.publish(active.sandboxName, "run_end", {
+        runId: active.runId,
+        status: finalStatus,
+        exitCode,
+        error: errorMessage,
+        message: finalMessage,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.db.updateMessage(active.assistantMessageId, {
+        content: active.content,
+        thinking: active.thinking,
+        tool_calls: active.toolCalls,
+        status: "error",
+        error: msg,
+      });
+      this.db.finishRun(active.runId, {
+        status: "error",
+        error: msg,
+      });
+      this.publish(active.sandboxName, "run_end", {
+        runId: active.runId,
+        status: "error",
+        error: msg,
+        message: this.db.getMessage(active.assistantMessageId),
+      });
+    } finally {
+      this.activeRuns.delete(active.sandboxName);
+    }
+  }
+}

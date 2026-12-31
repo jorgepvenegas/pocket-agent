@@ -1,0 +1,7 @@
+{"event":"init","conversation_id":"aaaa1509-907a-47f9-922f-2b79afa8368b","init":{"cwd":"/home/agent/workspace","permission_mode":"always-proceed"}}
+{"event":"step_update","step_update":{"conversation_id":"aaaa1509-907a-47f9-922f-2b79afa8368b","step_index":0,"state":"DONE","step_type":"user_input"}}
+{"event":"step_update","step_update":{"conversation_id":"aaaa1509-907a-47f9-922f-2b79afa8368b","step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"pwd"}}}}
+{"event":"step_update","step_update":{"conversation_id":"aaaa1509-907a-47f9-922f-2b79afa8368b","step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.244472,"tool_info":{"name":"run_command","parameters":{"CommandLine":"pwd"},"output":"Command exited with code 0.\n\nCommand output:\n/home/agent/workspace\r\n"}}}
+{"event":"step_update","step_update":{"conversation_id":"aaaa1509-907a-47f9-922f-2b79afa8368b","step_index":3,"state":"ACTIVE","step_type":"agent_response","text_delta":"The current working directory is "}}
+{"event":"step_update","step_update":{"conversation_id":"aaaa1509-907a-47f9-922f-2b79afa8368b","step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"/home/agent/workspace.\n","duration_seconds":3.27}}
+{"event":"result","result":{"conversation_id":"aaaa1509-907a-47f9-922f-2b79afa8368b","status":"SUCCESS","response":"The current working directory is /home/agent/workspace.\n","duration_seconds":5.96,"num_turns":1}}
