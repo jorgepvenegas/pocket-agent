@@ -1,0 +1,33 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+displayName: Unified Agents (agy, omp, pi)
+description: >-
+  Unified shell-docker sandbox with Google Antigravity (agy), oh-my-pi (omp),
+  and Earendil Works pi preinstalled for unattended autonomous coding runs.
+kind: workload
+version: "0.1.0"
+
+capabilities:
+  - type: com.docker.sandbox/sbx@1
+
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - deb.debian.org
+          - dhi.io
+          - registry.npmjs.org
+          - api.deepseek.com
+
+  - type: com.docker.sandbox/agent-context@1
+    optional: true
+    config: &agent-context
+      filename: AGENTS.md
+      content: |
+        Unified autonomous coding sandbox on shell-docker (bash, git, apt,
+        Docker compose/buildx, curl, gh, jq, make, gcc, Python 3, Node/npm)
+        with agy, omp, and pi installed in /usr/local/bin.
+
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config: *agent-context
