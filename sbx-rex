@@ -10,12 +10,14 @@ usage() {
   cat <<'EOF'
 Usage:
   ./sbx-rex up <name> [workspace] [--clone] [--no-keepalive]
+  ./sbx-rex open <name> [cmd...]
   ./sbx-rex keepalive <name>
   ./sbx-rex down <name>
 
 Commands:
-  up         Create sandbox, sync sbx proxy/secret env, register ssh://<name>.sbx in Rex, and keep VM awake
-  keepalive  Keep an existing sandbox awake for unattended agent runs
+  up         Create sandbox, sync sbx proxy/secret env, register ssh://<name>.sbx in Rex, and keep VM + Mac awake
+  open       Open a Rex session on this Mac attached to the sandbox (visible from iOS/remote via Tailscale)
+  keepalive  Keep an existing sandbox (and Mac on AC power) awake for unattended agent runs
   down       Stop keepalive, remove sandbox, and remove host from rex hosts
 EOF
   exit 1
@@ -35,7 +37,7 @@ stop_keepalive() {
 start_keepalive() {
   local name="$1"
   stop_keepalive "$name"
-  nohup sbx exec --no-progress "$name" sleep infinity </dev/null >/dev/null 2>&1 &
+  nohup caffeinate -s sbx exec --no-progress "$name" sleep infinity </dev/null >/dev/null 2>&1 &
   echo $! > "$PID_DIR/${name}.pid"
 }
 
@@ -113,6 +115,17 @@ case "$cmd" in
       rex -S "$name" new sandbox >/dev/null
     fi
     echo "Ready: rex -S $name ls  (endpoint: $endpoint)"
+    ;;
+
+  open)
+    name="${1:-}"
+    [[ -n "$name" ]] || usage
+    shift
+    if [[ $# -gt 0 ]]; then
+      rex new "$name" -- ssh -t "${name}.sbx" "$@"
+    else
+      rex new "$name" -- ssh "${name}.sbx"
+    fi
     ;;
 
   keepalive)
