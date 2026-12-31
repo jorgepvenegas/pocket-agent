@@ -3,24 +3,45 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KIT_DIR="$SCRIPT_DIR/agents"
+PID_DIR="${HOME}/.cache/sbx-rex"
+mkdir -p "$PID_DIR"
 
 usage() {
   cat <<'EOF'
 Usage:
-  ./sbx-rex up <name> [workspace] [--clone] [--port 7297]
+  ./sbx-rex up <name> [workspace] [--clone] [--no-keepalive]
+  ./sbx-rex keepalive <name>
   ./sbx-rex down <name>
 
 Commands:
-  up    Create sandbox, sync sbx proxy/secret env for Rex, start Rex server on 127.0.0.1:<port>, and register host
-  down  Remove sandbox and remove host from rex hosts
+  up         Create sandbox, sync sbx proxy/secret env, register ssh://<name>.sbx in Rex, and keep VM awake
+  keepalive  Keep an existing sandbox awake for unattended agent runs
+  down       Stop keepalive, remove sandbox, and remove host from rex hosts
 EOF
   exit 1
 }
 
-sync_env_and_start_rex() {
+stop_keepalive() {
   local name="$1"
-  sbx exec "$name" bash -c '
-    python3 - <<'"'"'PY'"'"'
+  local pidfile="$PID_DIR/${name}.pid"
+  if [[ -f "$pidfile" ]]; then
+    local pid
+    pid="$(cat "$pidfile" 2>/dev/null || true)"
+    [[ -n "$pid" ]] && kill "$pid" >/dev/null 2>&1 || true
+    rm -f "$pidfile"
+  fi
+}
+
+start_keepalive() {
+  local name="$1"
+  stop_keepalive "$name"
+  nohup sbx exec --no-progress "$name" sleep infinity </dev/null >/dev/null 2>&1 &
+  echo $! > "$PID_DIR/${name}.pid"
+}
+
+sync_env() {
+  local name="$1"
+  sbx exec --no-progress "$name" python3 - <<'PY'
 import os, shlex
 
 exact = {
@@ -43,8 +64,6 @@ for k in sorted(os.environ):
 with open("/etc/sandbox-persistent.sh", "w") as f:
     f.write("\n".join(lines) + "\n")
 PY
-    rex server start --extra-listen 0.0.0.0:7297 --allow-anonymous
-  '
 }
 
 cmd="${1:-}"
@@ -58,36 +77,55 @@ case "$cmd" in
 
     workspace=""
     clone_flag=()
-    port="7297"
+    keepalive="1"
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --clone) clone_flag=(--clone); shift ;;
-        --port) port="${2:?missing port}"; shift 2 ;;
+        --no-keepalive) keepalive="0"; shift ;;
         -h|--help) usage ;;
         *) workspace="$1"; shift ;;
       esac
     done
 
-    create_args=(--name "$name" -p "127.0.0.1:${port}:7297")
+    sbx setup ssh >/dev/null 2>&1 || true
+
+    create_args=(--name "$name")
     [[ ${#clone_flag[@]} -gt 0 ]] && create_args+=("${clone_flag[@]}")
     create_args+=("$KIT_DIR")
     [[ -n "$workspace" ]] && create_args+=("$workspace")
 
     sbx create "${create_args[@]}"
-    sync_env_and_start_rex "$name"
+    sync_env "$name"
 
-    rex hosts remove "$name" >/dev/null 2>&1 || true
-    rex hosts add "$name" "http://127.0.0.1:${port}"
+    if [[ "$keepalive" == "1" ]]; then
+      start_keepalive "$name"
+    fi
+
+    endpoint="ssh://${name}.sbx"
+    if rex hosts --json 2>/dev/null | jq -e --arg n "$name" '.hosts[]? | select(.label == $n)' >/dev/null 2>&1; then
+      rex hosts edit "$name" --endpoint "$endpoint" >/dev/null
+    else
+      rex hosts add "$name" "$endpoint" >/dev/null
+    fi
+
     if [[ -z "$(rex -S "$name" ls --json 2>/dev/null | jq -r '.sessions[0].session_id // empty')" ]]; then
       rex -S "$name" new sandbox >/dev/null
     fi
-    echo "Ready: rex -S $name ls  (or open '$name' in Rex for Mac)"
+    echo "Ready: rex -S $name ls  (endpoint: $endpoint)"
+    ;;
+
+  keepalive)
+    name="${1:-}"
+    [[ -n "$name" ]] || usage
+    start_keepalive "$name"
+    echo "Keepalive running for $name (pid $(cat "$PID_DIR/${name}.pid"))"
     ;;
 
   down)
     name="${1:-}"
     [[ -n "$name" ]] || usage
+    stop_keepalive "$name"
     sbx rm --force "$name" || true
     rex hosts remove "$name" || true
     ;;
