@@ -88,6 +88,7 @@ export class StateDB {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS sandboxes (
         name TEXT PRIMARY KEY,
+        profile TEXT,
         repo_path TEXT,
         repo_name TEXT,
         clone_mode INTEGER NOT NULL DEFAULT 1,
@@ -146,6 +147,14 @@ export class StateDB {
       CREATE INDEX IF NOT EXISTS idx_logs_sandbox ON logs(sandbox_name, id DESC);
     `);
 
+    const sbxCols = this.db
+      .query<{ name: string }, []>("PRAGMA table_info(sandboxes)")
+      .all()
+      .map((c) => c.name);
+    if (!sbxCols.includes("profile")) {
+      this.db.exec("ALTER TABLE sandboxes ADD COLUMN profile TEXT;");
+    }
+
     const msgCols = this.db
       .query<{ name: string }, []>("PRAGMA table_info(messages)")
       .all()
@@ -198,6 +207,7 @@ export class StateDB {
 
   upsertSandbox(input: {
     name: string;
+    profile?: string | null;
     repo_path?: string | null;
     repo_name?: string | null;
     clone_mode?: boolean;
@@ -211,12 +221,13 @@ export class StateDB {
       this.db
         .query(
           `INSERT INTO sandboxes (
-            name, repo_path, repo_name, clone_mode, agent, model, working_dir,
+            name, profile, repo_path, repo_name, clone_mode, agent, model, working_dir,
             pi_session_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           input.name,
+          input.profile ?? null,
           input.repo_path ?? null,
           input.repo_name ?? null,
           input.clone_mode === false ? 0 : 1,
@@ -231,6 +242,7 @@ export class StateDB {
       this.db
         .query(
           `UPDATE sandboxes SET
+            profile = COALESCE(?, profile),
             repo_path = COALESCE(?, repo_path),
             repo_name = COALESCE(?, repo_name),
             clone_mode = ?,
@@ -241,6 +253,7 @@ export class StateDB {
            WHERE name = ?`
         )
         .run(
+          input.profile !== undefined ? input.profile : existing.profile,
           input.repo_path !== undefined ? input.repo_path : existing.repo_path,
           input.repo_name !== undefined ? input.repo_name : existing.repo_name,
           input.clone_mode !== undefined ? (input.clone_mode ? 1 : 0) : existing.clone_mode,
@@ -257,6 +270,7 @@ export class StateDB {
   updateSandboxSettings(
     name: string,
     patch: {
+      profile?: string | null;
       agent?: AgentType;
       model?: string | null;
       working_dir?: string | null;
@@ -271,6 +285,7 @@ export class StateDB {
     this.db
       .query(
         `UPDATE sandboxes SET
+          profile = ?,
           agent = ?,
           model = ?,
           working_dir = ?,
@@ -281,6 +296,7 @@ export class StateDB {
          WHERE name = ?`
       )
       .run(
+        patch.profile !== undefined ? patch.profile : existing.profile,
         patch.agent ?? existing.agent,
         patch.model !== undefined ? patch.model : existing.model,
         patch.working_dir !== undefined ? patch.working_dir : existing.working_dir,

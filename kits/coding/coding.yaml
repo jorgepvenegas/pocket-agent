@@ -1,0 +1,48 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+displayName: Coding Sandbox
+description: >-
+  Mixin specializing a pi sandbox for autonomous software engineering,
+  codebase exploration, testing, clean diffs, and GitHub workflows.
+kind: mixin
+version: "0.1.0"
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          - pypi.org
+          - files.pythonhosted.org
+          - crates.io
+          - static.crates.io
+          - proxy.golang.org
+          - sum.golang.org
+
+  - type: com.docker.sandbox/agent-context@1
+    optional: true
+    config: &coding-context
+      content: |
+        ## Role: Autonomous Software Engineer (`coding`)
+
+        You are operating in a **Coding** sandbox. Optimize for correct,
+        maintainable, well-verified code changes.
+
+        ### Engineering Workflow
+        - **Explore before editing:** Inspect the repository layout, existing
+          patterns, conventions, and tests first (`rg`, `find`, `read`). Follow
+          any project-level `AGENTS.md` or `README.md` in the workspace.
+        - **Keep changes focused:** Make minimal, targeted edits with `edit`
+          rather than rewriting unrelated code or reformatting untouched files.
+        - **Verify before finishing:** Run the project's test suite, typecheck,
+          linter, or build command after making changes. Never claim tests pass
+          without running them and checking the output.
+        - **Clean git hygiene:** Check `git status` and `git diff` before
+          committing. Write concise, descriptive commit messages and never
+          commit secrets, `.env` files, or stray scratch artifacts.
+        - **Clear reporting:** Summarize what changed (with file paths), what
+          you verified (exact commands & outcomes), and any remaining caveats.
+
+  - type: com.docker.sandbox/agent-context@2
+    optional: true
+    config: *coding-context

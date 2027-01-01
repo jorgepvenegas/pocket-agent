@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/app.css?v=5" />
+  <link rel="stylesheet" href="/app.css?v=6" />
 </head>
 <body>
   <div id="app" class="app">
@@ -93,16 +93,23 @@
           <button class="icon-btn" data-close="modal-new" aria-label="Close">✕</button>
         </div>
         <form id="form-new-sandbox" class="sheet-body form-stack">
-          <label class="field">
-            <span class="field-label">Repository</span>
+          <div class="field">
+            <span class="field-label">Sandbox Type</span>
+            <div id="new-profile-grid" class="profile-grid" role="radiogroup" aria-label="Sandbox Type"></div>
+            <div id="new-profile-desc" class="profile-hint muted small"></div>
+          </div>
+
+          <label id="new-repo-wrap" class="field">
+            <span class="field-label">Repository <span id="new-repo-opt" class="muted hidden">(optional)</span></span>
             <select id="new-repo" name="repoPath"></select>
           </label>
 
           <div id="new-mode-wrap" class="field">
             <span class="field-label">Workspace Mode</span>
             <div class="segmented" role="radiogroup">
-              <button type="button" class="seg-btn active" data-clone="true">--clone (isolated)</button>
-              <button type="button" class="seg-btn" data-clone="false">Bind mount</button>
+              <button type="button" class="seg-btn active" data-ws-mode="clone">--clone</button>
+              <button type="button" class="seg-btn" data-ws-mode="mount">Bind mount</button>
+              <button type="button" class="seg-btn" data-ws-mode="readonly">Read-only</button>
             </div>
           </div>
 
@@ -237,6 +244,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="/app.js?v=5"></script>
+  <script type="module" src="/app.js?v=6"></script>
 </body>
 </html>

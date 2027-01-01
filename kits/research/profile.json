@@ -1,0 +1,12 @@
+{
+  "id": "research",
+  "label": "Investigation & Research",
+  "shortLabel": "Research",
+  "description": "Deep web research, fact-checking, data analysis, charts, and cited reports",
+  "defaultModel": "deepseek/deepseek-v4-pro",
+  "workspaceMode": "readonly",
+  "defaultWorkspace": "empty",
+  "namePrefix": "research",
+  "syncGit": false,
+  "order": 2
+}

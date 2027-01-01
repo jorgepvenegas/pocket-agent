@@ -1,0 +1,12 @@
+{
+  "id": "family",
+  "label": "Family Assistant",
+  "shortLabel": "Family",
+  "description": "Everyday household helper for meals, trips, shopping, school, lists, and photos",
+  "defaultModel": "deepseek/deepseek-flash",
+  "workspaceMode": "none",
+  "defaultWorkspace": "empty",
+  "namePrefix": "family",
+  "syncGit": false,
+  "order": 3
+}

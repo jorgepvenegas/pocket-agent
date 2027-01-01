@@ -2,8 +2,8 @@
 schemaVersion: "3"
 displayName: Pi Agent Sandbox
 description: >-
-  shell-docker sandbox with Earendil Works pi preinstalled for unattended
-  autonomous coding runs.
+  Base shell-docker sandbox with Earendil Works pi preinstalled for specialized
+  autonomous agent runs (coding, research, family assistant, and custom mixins).
 kind: workload
 version: "0.1.0"
 
@@ -29,9 +29,10 @@ capabilities:
       content: |
         ## Sandbox Environment
 
-        Autonomous coding sandbox on shell-docker (bash, git, apt,
-        Docker compose/buildx, curl, gh, jq, make, gcc, Python 3, Node/npm)
-        with `pi` installed in `/usr/local/bin`.
+        Isolated `pi` agent sandbox on shell-docker (bash, git, apt,
+        Docker compose/buildx, curl, gh, jq, rg, make, gcc, Python 3, uv,
+        Node/npm) with `pi` and `pi-web-access` (web search & page fetch)
+        preinstalled. Follow any specialized role instructions appended below.
 
         ## GitHub CLI (`gh`) & Creating Repositories
 

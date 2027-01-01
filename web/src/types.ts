@@ -1,4 +1,18 @@
 export type AgentType = "pi";
+export type ProfileWorkspaceMode = "clone" | "readonly" | "mount" | "none";
+
+export interface SandboxProfile {
+  id: string;
+  label: string;
+  shortLabel: string;
+  description: string;
+  defaultModel: string | null;
+  workspaceMode: ProfileWorkspaceMode;
+  defaultWorkspace: "repo" | "empty";
+  namePrefix: string;
+  syncGit: boolean;
+  order: number;
+}
 
 export type MessageStatus = "streaming" | "done" | "error" | "cancelled";
 export type RunStatus = "running" | "done" | "error" | "cancelled";
@@ -22,6 +36,7 @@ export interface ToolCallItem {
 
 export interface SandboxRecord {
   name: string;
+  profile: string | null;
   repo_path: string | null;
   repo_name: string | null;
   clone_mode: number;
@@ -85,6 +100,7 @@ export interface SbxLiveInfo {
 
 export interface SandboxSummary {
   name: string;
+  profile: string | null;
   vmStatus: string;
   runStatus: "busy" | "idle" | "creating";
   agent: AgentType;

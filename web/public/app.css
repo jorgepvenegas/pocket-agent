@@ -278,6 +278,81 @@ button {
   background: rgba(52, 211, 153, 0.1);
 }
 
+.badge-profile-coding {
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.38);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.badge-profile-research {
+  color: #c084fc;
+  border-color: rgba(192, 132, 252, 0.38);
+  background: rgba(192, 132, 252, 0.12);
+}
+
+.badge-profile-family {
+  color: #34d399;
+  border-color: rgba(52, 211, 153, 0.38);
+  background: rgba(52, 211, 153, 0.12);
+}
+
+/* Profile Picker Grid */
+.profile-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.profile-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 10px;
+  border-radius: 11px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  text-align: left;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.profile-card:active:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.profile-card.active {
+  background: var(--surface-2);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.profile-card[data-profile-id="research"].active {
+  border-color: #c084fc;
+  box-shadow: 0 0 0 1px rgba(192, 132, 252, 0.25);
+}
+
+.profile-card[data-profile-id="family"].active {
+  border-color: #34d399;
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.25);
+}
+
+.profile-card-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.profile-card-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.3;
+}
+
+.profile-hint {
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
 /* Sandbox Cards */
 .sandbox-card {
   width: 100%;

@@ -21,7 +21,7 @@ export function assertValidSandboxName(name: string): string {
   return trimmed;
 }
 
-export function generateSandboxName(repoName?: string | null): string {
+export function generateSandboxName(repoName?: string | null, prefix?: string | null): string {
   const rand = crypto.randomUUID().slice(0, 4);
   if (repoName) {
     const clean = repoName
@@ -31,7 +31,12 @@ export function generateSandboxName(repoName?: string | null): string {
       .slice(0, 20);
     if (clean) return `${clean}-${rand}`;
   }
-  return `sbx-${rand}`;
+  const cleanPrefix = (prefix || "sbx")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 16);
+  return `${cleanPrefix || "sbx"}-${rand}`;
 }
 
 export async function execCmd(
@@ -158,19 +163,26 @@ export function parseCreationStep(line: string): {
 
 export async function createSandboxHost(opts: {
   name: string;
+  profile?: string | null;
   repoPath?: string | null;
   cloneMode: boolean;
+  readOnly?: boolean;
   onOutput?: (evt: { stream: "stdout" | "stderr"; line: string }) => void;
 }): Promise<{ stdout: string; stderr: string }> {
   const valid = assertValidSandboxName(opts.name);
   const args = [SBX_REX_BIN, "up", valid];
+  if (opts.profile) {
+    args.push("--profile", opts.profile);
+  }
   if (opts.repoPath) {
     const resolved = resolve(opts.repoPath);
     if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
       throw new Error(`Repository path does not exist: ${resolved}`);
     }
     args.push(resolved);
-    if (opts.cloneMode) {
+    if (opts.readOnly) {
+      args.push("--ro");
+    } else if (opts.cloneMode) {
       args.push("--clone");
     }
   }

@@ -3,6 +3,7 @@ import { basename, resolve } from "node:path";
 import { getAdapter } from "./adapters/index.ts";
 import { StateDB } from "./db.ts";
 import { decodeImageBase64, defaultMediaDir, MediaStore } from "./media.ts";
+import { assertValidProfile, listProfiles } from "./profiles.ts";
 import { TurnRunner } from "./runner.ts";
 import {
   assertValidSandboxName,
@@ -109,6 +110,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
   const creatingSandboxes = new Map<
     string,
     {
+      profile: string | null;
       agent: AgentType;
       model: string | null;
       repoName: string | null;
@@ -141,6 +143,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
       seen.add(name);
       results.push({
         name,
+        profile: creating.profile,
         vmStatus: "creating",
         runStatus: "creating",
         agent: creating.agent,
@@ -174,6 +177,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
 
       results.push({
         name: live.name,
+        profile: rec?.profile ?? null,
         vmStatus: live.status || "unknown",
         runStatus: busy ? "busy" : "idle",
         agent: "pi",
@@ -209,6 +213,12 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         return json({ ok: true, time: Date.now() });
       }
 
+      // List specialized sandbox profiles
+      if (pathname === "/api/profiles" && method === "GET") {
+        const profiles = listProfiles();
+        return json({ profiles });
+      }
+
       // List ~/code repos
       if (pathname === "/api/repos" && method === "GET") {
         const repos = await listCodeRepos();
@@ -230,25 +240,29 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
       // Create sandbox
       if (pathname === "/api/sandboxes" && method === "POST") {
         const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        const profileObj = assertValidProfile(body.profile);
+        const profileId = profileObj?.id ?? null;
         const repoPath =
           typeof body.repoPath === "string" && body.repoPath.trim() ? body.repoPath.trim() : null;
         const repoName = repoPath ? basename(repoPath) : null;
         const rawName = typeof body.name === "string" && body.name.trim()
           ? body.name.trim()
-          : generateSandboxName(repoName);
+          : generateSandboxName(repoName, profileObj?.namePrefix ?? null);
         const name = assertValidSandboxName(rawName);
-        const cloneMode = body.cloneMode !== false;
+        const readOnly = body.readOnly === true || body.workspaceMode === "readonly";
+        const cloneMode = !readOnly && body.cloneMode !== false && body.workspaceMode !== "mount";
         const agent = parseAgent(body.agent, "pi");
         const model =
           typeof body.model === "string" && body.model.trim()
             ? body.model.trim()
-            : getAdapter(agent).defaultModel;
+            : profileObj?.defaultModel ?? getAdapter(agent).defaultModel;
 
         if (creatingSandboxes.has(name)) {
           return errorJson(`Sandbox '${name}' is already being created`, 409);
         }
 
         const creatingEntry = {
+          profile: profileId,
           agent,
           model,
           repoName,
@@ -277,8 +291,10 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
           try {
             await createSandboxImpl({
               name,
+              profile: profileId,
               repoPath,
               cloneMode,
+              readOnly,
               onOutput: ({ stream, line }) => {
                 const parsed = parseCreationStep(line);
                 if (parsed) {
@@ -306,6 +322,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
 
             const record = db.upsertSandbox({
               name,
+              profile: profileId,
               repo_path: repoPath,
               repo_name: repoName,
               clone_mode: cloneMode,

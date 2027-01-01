@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Zero-dependency SVG horizontal bar chart generator for research reports.
+
+Usage:
+  sbx-chart --title "Latency (ms)" --unit "ms" --out /home/agent/workspace/charts/latency.svg \
+    --data '[{"label":"Option A","value":42},{"label":"Option B","value":18}]'
+
+Or pipe JSON via stdin:
+  echo '[{"label":"A","value":10},{"label":"B","value":25}]' | sbx-chart --title "Comparison" --out chart.svg
+"""
+
+import argparse
+import html
+import json
+import os
+import sys
+
+
+def render_svg(title: str, subtitle: str, unit: str, items: list[dict]) -> str:
+    width = 760
+    pad_x = 28
+    label_w = 210
+    value_w = 90
+    bar_x = pad_x + label_w
+    bar_max_w = width - bar_x - pad_x - value_w
+    row_h = 38
+    header_h = 72 if subtitle else 52
+    footer_h = 24
+    height = header_h + max(1, len(items)) * row_h + footer_h
+
+    values = [float(i["value"]) for i in items]
+    max_val = max(values) if values else 1.0
+    if max_val <= 0:
+        max_val = 1.0
+
+    palette = ["#38bdf8", "#34d399", "#a78bfa", "#fbbf24", "#fb7185", "#60a5fa"]
+
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">',
+        '<defs><style>'
+        'text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}'
+        '</style></defs>',
+        f'<rect width="{width}" height="{height}" rx="12" fill="#0b0f17" stroke="#263147" stroke-width="1"/>',
+        f'<text x="{pad_x}" y="32" fill="#eef2ff" font-size="18" font-weight="700">{html.escape(title)}</text>',
+    ]
+    if subtitle:
+        parts.append(
+            f'<text x="{pad_x}" y="53" fill="#94a3b8" font-size="12.5">{html.escape(subtitle)}</text>'
+        )
+
+    for idx, item in enumerate(items):
+        y = header_h + idx * row_h
+        label = str(item.get("label", f"Item {idx + 1}"))
+        if len(label) > 28:
+            label = label[:27] + "…"
+        val = float(item["value"])
+        bar_w = max(2.0, (max(0.0, val) / max_val) * bar_max_w)
+        color = str(item.get("color") or palette[idx % len(palette)])
+        formatted_val = (
+            f"{int(val):,}" if val.is_integer() else f"{val:,.2f}"
+        ) + (f" {unit}" if unit else "")
+
+        parts.append(
+            f'<text x="{bar_x - 12}" y="{y + 21}" text-anchor="end" fill="#cbd5e1" font-size="13">{html.escape(label)}</text>'
+        )
+        parts.append(
+            f'<rect x="{bar_x}" y="{y + 7}" width="{bar_max_w}" height="20" rx="5" fill="#192235"/>'
+        )
+        parts.append(
+            f'<rect x="{bar_x}" y="{y + 7}" width="{bar_w:.1f}" height="20" rx="5" fill="{html.escape(color)}"/>'
+        )
+        parts.append(
+            f'<text x="{bar_x + bar_w + 10:.1f}" y="{y + 21}" fill="#eef2ff" font-size="12.5" font-weight="600">{html.escape(formatted_val)}</text>'
+        )
+
+    parts.append("</svg>\n")
+    return "\n".join(parts)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Generate a clean SVG bar chart.")
+    ap.add_argument("--title", required=True, help="Chart title")
+    ap.add_argument("--subtitle", default="", help="Optional subtitle or source note")
+    ap.add_argument("--unit", default="", help="Optional value suffix (e.g. ms, %%, USD)")
+    ap.add_argument("--data", default="", help="JSON array of {label, value, color?}")
+    ap.add_argument("--out", required=True, help="Output .svg path")
+    args = ap.parse_args()
+
+    raw = args.data.strip() if args.data else sys.stdin.read().strip()
+    if not raw:
+        print("Error: provide --data JSON or pipe JSON via stdin", file=sys.stderr)
+        return 1
+    items = json.loads(raw)
+    if not isinstance(items, list) or not items:
+        print("Error: data must be a non-empty JSON array", file=sys.stderr)
+        return 1
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    svg = render_svg(args.title, args.subtitle, args.unit, items)
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write(svg)
+    print(args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

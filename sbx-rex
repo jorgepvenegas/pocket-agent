@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KIT_DIR="$SCRIPT_DIR/agents"
+KITS_DIR="$SCRIPT_DIR/kits"
 PID_DIR="${HOME}/.cache/sbx-rex"
 UNSLOTH_HOST_URL="${SBX_UNSLOTH_HOST_URL:-http://127.0.0.1:8888}"
 UNSLOTH_SANDBOX_URL="${SBX_UNSLOTH_SANDBOX_URL:-http://host.docker.internal:8888}"
@@ -12,7 +13,8 @@ mkdir -p "$PID_DIR"
 usage() {
   cat <<'EOF'
 Usage:
-  ./sbx-rex up <name> [workspace] [--clone] [--no-keepalive]
+  ./sbx-rex up <name> [workspace] [--profile <id>] [--kit <ref>...] [--clone|--ro] [--no-keepalive]
+  ./sbx-rex profiles
   ./sbx-rex open <name> [cmd...]
   ./sbx-rex keepalive <name>
   ./sbx-rex down <name>
@@ -22,7 +24,8 @@ Usage:
   ./sbx-rex sync-unsloth <name>
 
 Commands:
-  up             Create sandbox, sync sbx proxy/secret env + Git/GitHub + Unsloth models, register ssh://<name>.sbx in Rex, and keep VM + Mac awake
+  up             Create sandbox (optionally specialized with --profile / --kit), sync env + Git/GitHub + Unsloth models, register in Rex, and keep VM + Mac awake
+  profiles       List available specialized sandbox profiles from ./kits/*/profile.json
   open           Open a Rex session on this Mac attached to the sandbox (visible from iOS/remote via Tailscale)
   keepalive      Keep an existing sandbox (and Mac on AC power) awake for unattended agent runs
   down           Stop keepalive, remove sandbox, and remove host from rex hosts
@@ -32,6 +35,88 @@ Commands:
   sync-unsloth   Sync UNSLOTH_API_KEY placeholder and local Unsloth models into pi config inside an existing sandbox
 EOF
   exit 1
+}
+
+list_profiles() {
+  python3 - "$KITS_DIR" <<'PY'
+import glob, json, os, sys
+
+kits_dir = sys.argv[1]
+profiles = []
+for path in sorted(glob.glob(os.path.join(kits_dir, "*", "profile.json"))):
+    try:
+        data = json.load(open(path, "r", encoding="utf-8"))
+        if isinstance(data, dict) and data.get("id"):
+            profiles.append(data)
+    except Exception:
+        continue
+
+profiles.sort(key=lambda p: (p.get("order", 999), p.get("id", "")))
+if not profiles:
+    print("No profiles found in", kits_dir)
+    sys.exit(0)
+
+for p in profiles:
+    pid = p.get("id", "")
+    label = p.get("label", pid)
+    model = p.get("defaultModel") or "default"
+    desc = p.get("description", "")
+    print(f"  {pid:<12} {label:<26} (default model: {model})")
+    if desc:
+        print(f"               {desc}")
+PY
+}
+
+sync_profile_assets() {
+  local name="$1"
+  local profile="$2"
+  local has_workspace="$3"
+
+  sbx exec --no-progress "$name" bash -s -- "$profile" "$has_workspace" <<'SH'
+set -euo pipefail
+profile="${1:-}"
+has_workspace="${2:-0}"
+
+# Link any mixin-provided skills into ~/.pi/agent/skills/ (owned by agent)
+mkdir -p "$HOME/.pi/agent/skills"
+if [[ -d /usr/local/share/sbx-profiles ]]; then
+  for skill_dir in /usr/local/share/sbx-profiles/*/skills/*; do
+    [[ -d "$skill_dir" ]] || continue
+    skill_name="$(basename "$skill_dir")"
+    ln -sfn "$skill_dir" "$HOME/.pi/agent/skills/$skill_name"
+  done
+fi
+
+# Promote the selected profile's kit agent-context into ~/.pi/agent/APPEND_SYSTEM.md
+# so pi always loads the role persona upfront on every turn (regardless of workspace path).
+if [[ -n "$profile" ]]; then
+  ws_parent="$(dirname "$PWD")"
+  ctx_file=""
+  for candidate in \
+    "${ws_parent}/kits-agent-context/${profile}.md" \
+    "$HOME/kits-agent-context/${profile}.md"; do
+    if [[ -f "$candidate" ]]; then
+      ctx_file="$candidate"
+      break
+    fi
+  done
+  if [[ -n "$ctx_file" ]]; then
+    cp "$ctx_file" "$HOME/.pi/agent/APPEND_SYSTEM.md"
+  fi
+fi
+
+# Seed tidy starter folders for empty research/family workspaces
+if [[ "$has_workspace" == "0" && -d "$HOME/workspace" ]]; then
+  case "$profile" in
+    research)
+      mkdir -p "$HOME/workspace/reports" "$HOME/workspace/sources" "$HOME/workspace/charts"
+      ;;
+    family)
+      mkdir -p "$HOME/workspace/lists" "$HOME/workspace/plans" "$HOME/workspace/recipes" "$HOME/workspace/notes"
+      ;;
+  esac
+fi
+SH
 }
 
 stop_keepalive() {
@@ -340,6 +425,10 @@ cmd="${1:-}"
 shift || usage
 
 case "$cmd" in
+  profiles)
+    list_profiles
+    ;;
+
   up)
     name="${1:-}"
     [[ -n "$name" ]] || usage
@@ -347,30 +436,98 @@ case "$cmd" in
 
     workspace=""
     clone_flag=()
+    ro_mode="0"
     keepalive="1"
+    profile=""
+    extra_kits=()
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --clone) clone_flag=(--clone); shift ;;
+        --ro|--read-only) ro_mode="1"; shift ;;
         --no-keepalive) keepalive="0"; shift ;;
+        --profile|-p)
+          [[ $# -ge 2 ]] || { echo "Error: --profile requires a value" >&2; exit 1; }
+          profile="$2"
+          shift 2
+          ;;
+        --profile=*)
+          profile="${1#*=}"
+          shift
+          ;;
+        --kit)
+          [[ $# -ge 2 ]] || { echo "Error: --kit requires a value" >&2; exit 1; }
+          extra_kits+=("$2")
+          shift 2
+          ;;
+        --kit=*)
+          extra_kits+=("${1#*=}")
+          shift
+          ;;
         -h|--help) usage ;;
+        -*)
+          echo "Error: unknown option '$1'" >&2
+          usage
+          ;;
         *) workspace="$1"; shift ;;
       esac
     done
+
+    if [[ "$ro_mode" == "1" && ${#clone_flag[@]} -gt 0 ]]; then
+      echo "Error: --clone and --ro cannot be combined" >&2
+      exit 1
+    fi
+
+    profile_kits=()
+    if [[ -n "$profile" ]]; then
+      if [[ ! "$profile" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+        echo "Error: invalid profile name '$profile'" >&2
+        exit 1
+      fi
+      profile_dir="$KITS_DIR/$profile"
+      if [[ ! -d "$profile_dir" || ! -f "$profile_dir/${profile}.yaml" ]]; then
+        echo "Error: unknown profile '$profile'. Run './sbx-rex profiles' to list available profiles." >&2
+        exit 1
+      fi
+      profile_kits+=("$profile_dir")
+    fi
 
     echo "[1/6] Configuring SSH proxy..."
     sbx setup ssh >/dev/null 2>&1 || true
 
     create_args=(--name "$name")
     [[ ${#clone_flag[@]} -gt 0 ]] && create_args+=("${clone_flag[@]}")
+    if [[ ${#profile_kits[@]} -gt 0 ]]; then
+      for k in "${profile_kits[@]}"; do
+        create_args+=(--kit "$k")
+      done
+    fi
+    if [[ ${#extra_kits[@]} -gt 0 ]]; then
+      for k in "${extra_kits[@]}"; do
+        create_args+=(--kit "$k")
+      done
+    fi
     create_args+=("$KIT_DIR")
-    [[ -n "$workspace" ]] && create_args+=("$workspace")
+    if [[ -n "$workspace" ]]; then
+      if [[ "$ro_mode" == "1" ]]; then
+        create_args+=("${workspace}:ro")
+      else
+        create_args+=("$workspace")
+      fi
+    fi
 
-    echo "[2/6] Creating and starting microVM..."
+    if [[ -n "$profile" ]]; then
+      echo "[2/6] Creating and starting '${profile}' microVM..."
+    else
+      echo "[2/6] Creating and starting microVM..."
+    fi
     sbx create "${create_args[@]}"
 
-    echo "[3/6] Syncing proxy and secret environment..."
+    echo "[3/6] Syncing proxy, secret env, and profile skills..."
     sync_env "$name"
+    has_ws="0"
+    [[ -n "$workspace" ]] && has_ws="1"
+    sync_profile_assets "$name" "$profile" "$has_ws" || true
 
     echo "[4/6] Syncing Git identity and GitHub auth..."
     sync_git "$name" || true

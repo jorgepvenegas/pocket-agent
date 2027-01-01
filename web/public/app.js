@@ -3,6 +3,7 @@
 const state = {
   view: "home", // "home" | "chat"
   sandboxes: [],
+  profiles: [],
   repos: [],
   unslothModels: [],
   currentName: null,
@@ -15,10 +16,36 @@ const state = {
   pendingImages: [],
   homeTimer: null,
   newForm: {
-    cloneMode: true,
+    profile: "coding",
+    workspaceMode: "clone", // "clone" | "mount" | "readonly"
+    modelTouched: false,
     creating: false,
   },
 };
+
+const PROFILE_META_FALLBACK = {
+  coding: { shortLabel: "Coding", hint: "Send a prompt below — runs continue even if you lock your phone." },
+  research: { shortLabel: "Research", hint: "Ask a question to investigate, compare sources, analyze data, or generate charts." },
+  family: { shortLabel: "Family", hint: "Ask about meal plans, grocery lists, trips, shopping comparisons, school help, or attach a photo." },
+};
+
+function getProfileById(id) {
+  if (!id) return null;
+  return state.profiles.find((p) => p.id === id) || null;
+}
+
+function profileShortLabel(id) {
+  const p = getProfileById(id);
+  if (p) return p.shortLabel || p.label;
+  return PROFILE_META_FALLBACK[id]?.shortLabel || id;
+}
+
+function profileBadgeClass(id) {
+  if (id === "coding" || id === "research" || id === "family") {
+    return `badge badge-profile-${id}`;
+  }
+  return "badge badge-agent";
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -324,7 +351,14 @@ function renderSandboxList() {
               : "stopped";
       const repoLabel = s.repoName
         ? `${s.repoName}${s.cloneMode ? " · clone" : " · mount"}`
-        : "empty workspace";
+        : s.profile === "family"
+          ? "household workspace"
+          : s.profile === "research"
+            ? "research workspace"
+            : "empty workspace";
+      const profileBadge = s.profile
+        ? `<span class="${profileBadgeClass(s.profile)}">${escapeHtml(profileShortLabel(s.profile))}</span>`
+        : `<span class="badge badge-agent">${escapeHtml(s.agent)}</span>`;
       return `
         <button class="sandbox-card" data-open-sandbox="${escapeHtml(s.name)}">
           <div class="card-top">
@@ -335,7 +369,7 @@ function renderSandboxList() {
             <span class="card-time">${relativeTime(s.lastActivityAt)}</span>
           </div>
           <div class="card-badges">
-            <span class="badge badge-agent">${escapeHtml(s.agent)}</span>
+            ${profileBadge}
             <span class="badge">${escapeHtml(repoLabel)}</span>
             ${
               s.runStatus === "busy"
@@ -383,7 +417,7 @@ function formatElapsed(ms) {
 function setNewFormDisabled(disabled) {
   const form = $("form-new-sandbox");
   form
-    .querySelectorAll("input, select, button.seg-btn, button.chip")
+    .querySelectorAll("input, select, button.seg-btn, button.chip, button.profile-card")
     .forEach((el) => {
       el.disabled = disabled;
     });
@@ -412,6 +446,101 @@ function appendCreateProgressLog(line, stream = "stdout") {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
+async function loadProfiles() {
+  try {
+    const { profiles } = await api("/api/profiles");
+    state.profiles = Array.isArray(profiles) ? profiles : [];
+  } catch {
+    state.profiles = [];
+  }
+  if (state.profiles.length && !state.profiles.some((p) => p.id === state.newForm.profile)) {
+    state.newForm.profile = state.profiles[0].id;
+  }
+  renderProfilePicker();
+}
+
+function setWorkspaceMode(mode) {
+  state.newForm.workspaceMode = mode;
+  document.querySelectorAll("#new-mode-wrap .seg-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-ws-mode") === mode);
+  });
+}
+
+function selectProfile(profileId, { resetRepo = false } = {}) {
+  state.newForm.profile = profileId;
+  const profile = getProfileById(profileId);
+  renderProfilePicker();
+
+  const descEl = $("new-profile-desc");
+  if (descEl) {
+    descEl.textContent = profile?.description || "";
+  }
+
+  const modelInput = $("new-model");
+  if (modelInput) {
+    modelInput.placeholder = profile?.defaultModel || "deepseek/deepseek-flash";
+    if (!state.newForm.modelTouched) {
+      modelInput.value = profile?.defaultModel || "";
+    }
+  }
+
+  const repoWrap = $("new-repo-wrap");
+  const repoOpt = $("new-repo-opt");
+  const repoSelect = $("new-repo");
+  const hideRepo = profile?.workspaceMode === "none";
+
+  if (repoWrap) repoWrap.classList.toggle("hidden", hideRepo);
+  if (repoOpt) repoOpt.classList.toggle("hidden", profile?.defaultWorkspace === "repo");
+
+  if (hideRepo && repoSelect) {
+    repoSelect.value = "";
+  } else if (resetRepo && repoSelect && profile?.defaultWorkspace === "empty") {
+    repoSelect.value = "";
+  }
+
+  if (profile?.workspaceMode === "readonly") {
+    setWorkspaceMode("readonly");
+  } else if (profile?.workspaceMode === "mount") {
+    setWorkspaceMode("mount");
+  } else {
+    setWorkspaceMode("clone");
+  }
+
+  updateNewModeVisibility();
+}
+
+function renderProfilePicker() {
+  const grid = $("new-profile-grid");
+  if (!grid) return;
+  if (!state.profiles.length) {
+    grid.innerHTML = "";
+    return;
+  }
+  const subtitles = {
+    coding: "Code, tests & PRs",
+    research: "Web, data & charts",
+    family: "Meals, trips & lists",
+  };
+  grid.innerHTML = state.profiles
+    .map((p) => {
+      const active = p.id === state.newForm.profile ? " active" : "";
+      const sub = subtitles[p.id] || p.shortLabel || "";
+      return `<button type="button" class="profile-card${active}" data-profile-id="${escapeHtml(
+        p.id
+      )}" role="radio" aria-checked="${active ? "true" : "false"}">
+        <span class="profile-card-title">${escapeHtml(p.shortLabel || p.label)}</span>
+        <span class="profile-card-sub">${escapeHtml(sub)}</span>
+      </button>`;
+    })
+    .join("");
+
+  grid.querySelectorAll("[data-profile-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      selectProfile(btn.getAttribute("data-profile-id"), { resetRepo: true });
+    });
+  });
+}
+
 async function openNewSandboxModal() {
   $("modal-new").classList.remove("hidden");
   if (state.newForm.creating) {
@@ -420,8 +549,12 @@ async function openNewSandboxModal() {
   $("new-error").classList.add("hidden");
   resetCreateProgress();
   $("new-name").value = "";
+  state.newForm.modelTouched = false;
 
   void loadUnslothModels();
+  if (!state.profiles.length) {
+    await loadProfiles();
+  }
 
   const select = $("new-repo");
   select.innerHTML = `<option value="">Loading ~/code…</option>`;
@@ -440,7 +573,7 @@ async function openNewSandboxModal() {
   } catch {
     select.innerHTML = `<option value="">No repo (empty workspace)</option>`;
   }
-  updateNewModeVisibility();
+  selectProfile(state.newForm.profile || "coding", { resetRepo: true });
 }
 
 async function loadUnslothModels() {
@@ -481,14 +614,20 @@ function renderUnslothChips(containerId, targetInputId) {
 
   el.querySelectorAll("[data-unsloth-target]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const target = $(btn.getAttribute("data-unsloth-target"));
-      if (target) target.value = btn.getAttribute("data-unsloth-val") || "";
+      const targetId = btn.getAttribute("data-unsloth-target");
+      const target = $(targetId);
+      if (target) {
+        target.value = btn.getAttribute("data-unsloth-val") || "";
+        if (targetId === "new-model") state.newForm.modelTouched = true;
+      }
     });
   });
 }
 
 function updateNewModeVisibility() {
-  const hasRepo = Boolean($("new-repo").value);
+  const profile = getProfileById(state.newForm.profile);
+  const hideRepo = profile?.workspaceMode === "none";
+  const hasRepo = !hideRepo && Boolean($("new-repo").value);
   $("new-mode-wrap").classList.toggle("hidden", !hasRepo);
 }
 
@@ -519,10 +658,16 @@ async function submitNewSandbox(e) {
   progressEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
   try {
+    const profile = getProfileById(state.newForm.profile);
+    const hideRepo = profile?.workspaceMode === "none";
+    const repoPath = hideRepo ? null : $("new-repo").value || null;
     const payload = {
       name: $("new-name").value.trim() || undefined,
-      repoPath: $("new-repo").value || null,
-      cloneMode: state.newForm.cloneMode,
+      profile: state.newForm.profile || undefined,
+      repoPath,
+      workspaceMode: repoPath ? state.newForm.workspaceMode : undefined,
+      cloneMode: repoPath ? state.newForm.workspaceMode === "clone" : false,
+      readOnly: repoPath ? state.newForm.workspaceMode === "readonly" : false,
       model: $("new-model").value.trim() || undefined,
     };
 
@@ -664,7 +809,7 @@ function renderChatHeader() {
   const dot = $("chat-status-dot");
   dot.className = `status-dot ${state.busy ? "busy" : "running"}`;
   if (!s) return;
-  const parts = [s.agent];
+  const parts = [s.profile ? profileShortLabel(s.profile) : s.agent];
   if (s.model) parts.push(s.model);
   if (s.repo_name) parts.push(s.repo_name);
   $("chat-subtitle").textContent = parts.join(" · ");
@@ -770,10 +915,14 @@ function renderMessages(forceScroll = false) {
   const shouldScroll = forceScroll || isNearBottom(container);
 
   if (!state.messages.length) {
+    const profileId = state.currentSandbox?.profile;
+    const hint =
+      PROFILE_META_FALLBACK[profileId]?.hint ||
+      "Send a prompt below — runs continue even if you lock your phone.";
     container.innerHTML = `
       <div class="empty-state">
         <p>Ready in <strong>${escapeHtml(state.currentName)}</strong>.</p>
-        <p class="small">Send a prompt below — runs continue even if you lock your phone.</p>
+        <p class="small">${escapeHtml(hint)}</p>
       </div>`;
     return;
   }
@@ -1405,20 +1554,27 @@ function init() {
   // Segmented controls
   document.querySelectorAll("#new-mode-wrap .seg-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.newForm.cloneMode = btn.getAttribute("data-clone") === "true";
-      document.querySelectorAll("#new-mode-wrap .seg-btn").forEach((b) =>
-        b.classList.toggle("active", b === btn)
-      );
+      setWorkspaceMode(btn.getAttribute("data-ws-mode") || "clone");
     });
+  });
+
+  $("new-model").addEventListener("input", () => {
+    state.newForm.modelTouched = true;
   });
 
   // Model preset chips
   document.querySelectorAll("[data-model-target]").forEach((chip) => {
     chip.addEventListener("click", () => {
-      const target = $(chip.getAttribute("data-model-target"));
-      if (target) target.value = chip.getAttribute("data-model-val") || "";
+      const targetId = chip.getAttribute("data-model-target");
+      const target = $(targetId);
+      if (target) {
+        target.value = chip.getAttribute("data-model-val") || "";
+        if (targetId === "new-model") state.newForm.modelTouched = true;
+      }
     });
   });
+
+  void loadProfiles();
 
   // Modal close triggers
   document.querySelectorAll("[data-close]").forEach((el) => {

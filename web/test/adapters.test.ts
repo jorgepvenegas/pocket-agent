@@ -7,6 +7,7 @@ import { piAdapter } from "../src/adapters/pi.ts";
 import { shellQuote, type NormalizedEvent } from "../src/adapters/types.ts";
 import { StateDB } from "../src/db.ts";
 import { decodeImageBase64, MediaStore, mimeForImagePath } from "../src/media.ts";
+import { assertValidProfile, getProfile, listProfiles } from "../src/profiles.ts";
 import {
   assertValidSandboxName,
   generateSandboxName,
@@ -174,6 +175,8 @@ describe("StateDB & helpers", () => {
     expect(() => assertValidSandboxName("../bad")).toThrow();
     expect(() => assertValidSandboxName("bad;rm -rf /")).toThrow();
     expect(generateSandboxName("My Repo!")).toMatch(/^my-repo-[0-9a-f]{4}$/);
+    expect(generateSandboxName(null, "research")).toMatch(/^research-[0-9a-f]{4}$/);
+    expect(generateSandboxName(null, "family")).toMatch(/^family-[0-9a-f]{4}$/);
     expect(shellQuote("it's ok")).toBe("'it'\\''s ok'");
     expect(stripAnsi("\x1b[32mhello\x1b[0m world")).toBe("hello world");
     expect(parseCreationStep("[2/6] Creating and starting microVM...")).toEqual({
@@ -391,6 +394,7 @@ describe("StateDB & helpers", () => {
       const migrated = new StateDB(legacyPath);
       try {
         expect(migrated.getSandbox("old-box")?.agent).toBe("pi");
+        expect(migrated.getSandbox("old-box")?.profile).toBeNull();
         const m = migrated.createMessage({
           sandbox_name: "demo",
           role: "user",
@@ -533,5 +537,90 @@ describe("Unsloth integration", () => {
     });
     expect(second.alreadyLoaded).toBe(true);
     expect(calls.filter((c) => c.url.endsWith("/api/inference/load")).length).toBe(loadCallsBefore);
+  });
+});
+
+describe("Specialized sandbox profiles", () => {
+  test("discovers coding, research, and family profiles in order", () => {
+    const profiles = listProfiles();
+    expect(profiles.map((p) => p.id)).toEqual(["coding", "research", "family"]);
+    expect(getProfile("research")?.defaultModel).toBe("deepseek/deepseek-v4-pro");
+    expect(getProfile("family")?.workspaceMode).toBe("none");
+    expect(assertValidProfile("coding")?.id).toBe("coding");
+    expect(assertValidProfile(null)).toBeNull();
+    expect(() => assertValidProfile("nonexistent")).toThrow(/Unknown profile/);
+  });
+
+  test("GET /api/profiles and POST /api/sandboxes wire profile defaults and persistence", async () => {
+    const createdCalls: Array<{
+      name: string;
+      profile?: string | null;
+      cloneMode: boolean;
+      readOnly?: boolean;
+    }> = [];
+    const liveSandboxes: Array<{ name: string; status: string; effective_working_dir: string }> = [];
+
+    const { db, handleRequest } = createServer(":memory:", {
+      listLiveSandboxesFn: async () => liveSandboxes,
+      createSandboxFn: async (opts) => {
+        createdCalls.push({
+          name: opts.name,
+          profile: opts.profile,
+          cloneMode: opts.cloneMode,
+          readOnly: opts.readOnly,
+        });
+        liveSandboxes.push({
+          name: opts.name,
+          status: "running",
+          effective_working_dir: "/home/agent/workspace",
+        });
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    try {
+      const profRes = await handleRequest(new Request("http://localhost/api/profiles"));
+      expect(profRes.status).toBe(200);
+      const profData = (await profRes.json()) as { profiles: Array<{ id: string }> };
+      expect(profData.profiles.map((p) => p.id)).toEqual(["coding", "research", "family"]);
+
+      const badRes = await handleRequest(
+        new Request("http://localhost/api/sandboxes", {
+          method: "POST",
+          body: JSON.stringify({ profile: "invalid-role" }),
+        })
+      );
+      expect(badRes.status).toBe(400);
+
+      const res = await handleRequest(
+        new Request("http://localhost/api/sandboxes", {
+          method: "POST",
+          body: JSON.stringify({ profile: "research", workspaceMode: "readonly" }),
+        })
+      );
+      expect(res.status).toBe(201);
+      const body = (await res.json()) as {
+        sandbox: { name: string; profile: string; model: string };
+      };
+      expect(body.sandbox.name).toMatch(/^research-[0-9a-f]{4}$/);
+      expect(body.sandbox.profile).toBe("research");
+      expect(body.sandbox.model).toBe("deepseek/deepseek-v4-pro");
+      expect(createdCalls[0]).toMatchObject({
+        profile: "research",
+        cloneMode: false,
+        readOnly: true,
+      });
+
+      const listRes = await handleRequest(new Request("http://localhost/api/sandboxes"));
+      const listBody = (await listRes.json()) as {
+        sandboxes: Array<{ name: string; profile: string | null }>;
+      };
+      expect(listBody.sandboxes[0]).toMatchObject({
+        name: body.sandbox.name,
+        profile: "research",
+      });
+    } finally {
+      db.close();
+    }
   });
 });

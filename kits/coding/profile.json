@@ -1,0 +1,12 @@
+{
+  "id": "coding",
+  "label": "Coding",
+  "shortLabel": "Coding",
+  "description": "Autonomous software engineering on codebases, tests, diffs, and GitHub PRs",
+  "defaultModel": "deepseek/deepseek-flash",
+  "workspaceMode": "clone",
+  "defaultWorkspace": "repo",
+  "namePrefix": "code",
+  "syncGit": true,
+  "order": 1
+}

@@ -12,14 +12,15 @@ Run unattended autonomous **`pi`** coding agent runs inside isolated local micro
 
 ## Repository Layout
 
-* `agents/agents.yaml` — `sbx` v3 workload kit descriptor (`# syntax=docker/sandbox-kit:3`, `kind: workload`, `com.docker.sandbox/sbx@1`, runtime network allowlist).
-* `agents/agents.dockerfile` — Image built on `docker.io/sbx/shell:latest`:
+* `agents/agents.yaml` — `sbx` v3 base workload kit descriptor (`# syntax=docker/sandbox-kit:3`, `kind: workload`, `com.docker.sandbox/sbx@1`, runtime network allowlist).
+* `agents/agents.dockerfile` — Base image built on `docker.io/sbx/shell:latest`:
   * Latest Node copied from `docker.io/library/node:trixie-slim` (with `libatomic1` + `unzip`)
   * `pi` (`@earendil-works/pi-coding-agent@latest`) + `npm:pi-web-access` (preinstalled as `agent` for keyless web search & page fetch)
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)
-* `sbx-rex` — Host lifecycle wrapper (`up`, `open`, `keepalive`, `down`, `setup-github`, `sync-git`, `setup-unsloth`, `sync-unsloth`).
+* `kits/<id>/` — Composable `sbx` v3 **mixin kits** (`kind: mixin`, currently `coding`, `research`, `family`). Each folder holds `<id>.yaml`, `<id>.dockerfile` (`FROM scratch` overlay staging skills under `/usr/local/share/sbx-profiles/<id>/skills/` and optional helper scripts under `/usr/local/bin/`), and `profile.json` metadata auto-discovered by both `sbx-rex` and `sbx-web`.
+* `sbx-rex` — Host lifecycle wrapper (`up` with `--profile`/`--kit`/`--clone`/`--ro`, `profiles`, `open`, `keepalive`, `down`, `setup-github`, `sync-git`, `setup-unsloth`, `sync-unsloth`).
 * `sbx-web` — Host wrapper for the mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `install-launchd`).
-* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,sbx,runner,unsloth,media}.ts`, `web/src/adapters/pi.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db` and media at `~/.cache/sbx-web/media/`.
+* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,profiles,sbx,runner,unsloth,media}.ts`, `web/src/adapters/pi.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db` and media at `~/.cache/sbx-web/media/`.
 * `README.md` — Short operator quick-reference.
 
 ## Host Prerequisites & Current State
@@ -38,6 +39,7 @@ Run unattended autonomous **`pi`** coding agent runs inside isolated local micro
 5. **30s VM auto-stop & Mac sleep:** `sandboxd` auto-stops a microVM 30s after the last `sbx`/`ssh` session disconnects, and this MacBook has aggressive idle sleep. `sbx-rex up` starts a detached `caffeinate -s sbx exec --no-progress <name> sleep infinity` (PID in `~/.cache/sbx-rex/<name>.pid`); `sbx-rex down` tears it down.
 6. **Rex CLI syntax:** Use `rex version` (not `--version`), `rex hosts remove` (not `rm`), and `jq '.sessions[0]'` for `rex ls --json` (returns an object, not a bare array).
 7. **Local Unsloth Studio (`http://host.docker.internal:8888`) & `sbx secret`:** By default `sbx` only injects custom secrets over HTTPS (`secret.allowPlaintextHTTP=none`). Keep `sbx settings set secret.allowPlaintextHTTP localhost` enabled so `UNSLOTH_API_KEY` is injected on `http://host.docker.internal:8888`. Also note `pi` uses `"apiKey": "$UNSLOTH_API_KEY"` in `~/.pi/agent/models.json`.
+8. **Mixin `agent-context` & `FROM scratch` ownership:** In `sandbox-kit:3`, `kind: mixin` kits must **omit** `filename:` in `com.docker.sandbox/agent-context@1`/`@2` (bare `filename: AGENTS.md` is workload-kit-only; omitting it writes `<workspace-parent>/kits-agent-context/<id>.md` with a lazy pointer in `AGENTS.md`). `sbx-rex up` promotes that `<profile>.md` into `~/.pi/agent/APPEND_SYSTEM.md` so `pi` always loads the role persona upfront on Turn 1. Also never `COPY` into `/home/agent/...` from a `FROM scratch` mixin layer (implicit parent dirs would overlay `/home/agent` as `root:root`); stage skills under `/usr/local/share/sbx-profiles/<id>/skills/` and let `sbx-rex` symlink them into `~/.pi/agent/skills/` as `agent`.
 
 ## Common Verification Commands
 

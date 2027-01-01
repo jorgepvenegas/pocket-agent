@@ -20,18 +20,40 @@ Control `sbx` sandboxes from your iPhone (Home Screen PWA) or browser without ty
 
 Open the Tailscale HTTPS URL in iPhone Safari → **Share → Add to Home Screen**.
 
-* **Create sandboxes** from `~/code` repos (`--clone` or bind mount) or empty workspaces running **`pi`**.
+* **Specialized sandbox profiles (`coding`, `research`, `family`):** pick a sandbox type right in the **+ New** sheet (or via `./sbx-rex up <name> --profile <id>`). Each profile layers a v3 `sbx` mixin kit from [kits/](kits/) onto the base [agents/](agents/) image with role-specific `AGENTS.md` instructions, `pi` skills, starter workspace folders, network allowlist additions, and sensible workspace/model defaults.
+* **Create sandboxes** from `~/code` repos (`--clone`, bind mount, or `--ro` read-only) or empty workspaces running **`pi`**.
 * **Disconnect-safe streaming:** agent runs live on the MacBook and persist to `~/.cache/sbx-web/state.db`, so locking your phone never interrupts a turn.
 * **Diff & Git drawer:** inspect `git status`, commits ahead, colored unified `git diff`, and tap **Fetch to Mac** (`git fetch sandbox-<name>`) for `--clone` sandboxes.
 * **Logs & Shell drawer:** inspect raw stderr/logs or run quick one-off shell commands inside the sandbox.
 * **GitHub (`git` + `gh`):** run `./sbx-rex setup-github` once to bind the host `gh` token via `sbx secret` (never stored inside the VM). `./sbx-rex up` automatically syncs your host `git` `user.name`/`user.email`, rewrites `git@github.com:` remotes to HTTPS for `sbx` proxy auth, and runs `gh auth setup-git` (works across Rex, SSH, and `sbx-web`).
 * **Local Unsloth Studio inference:** run `./sbx-rex setup-unsloth` once to store a host-side `UNSLOTH_API_KEY` in `sbx secret` (never inside the VM). Local Unsloth models on `127.0.0.1:8888` appear as quick-pick chips in `sbx-web`, auto-sync into `~/.pi/agent/models.json` pointing at `http://host.docker.internal:8888/v1`, and **auto-load** on demand when you send a prompt. `pi` also includes preinstalled `pi-web-access` for keyless web search out of the box.
 
+## Specialized Sandbox Profiles (`kits/`)
+
+Profiles live under [kits/](kits/) as composable `sbx` v3 mixin kits (`kind: mixin`) paired with `profile.json` metadata (auto-discovered by both `./sbx-rex` and `sbx-web`):
+
+| Profile (`--profile`) | Best for | Defaults & Extras |
+|---|---|---|
+| **`coding`** | Autonomous software engineering on repos | `--clone` repo, `deepseek-flash`, `code-review` skill, package registry allowlists |
+| **`research`** | Deep web investigation, fact-checking, data analysis | Empty workspace (or `--ro` repo), `deepseek-v4-pro`, `deep-investigation` skill, `sbx-chart` SVG chart CLI, `reports/`/`sources/`/`charts/` folders |
+| **`family`** | Everyday family assistant (meals, trips, shopping, school, photos) | Empty household workspace, `deepseek-flash`, plain jargon-free tone, `family-planner` skill, `lists/`/`plans/`/`recipes/`/`notes/` folders |
+
+To add another specialized sandbox type, add a new directory under `kits/<name>/` with `<name>.yaml` (`kind: mixin`), `<name>.dockerfile`, and `profile.json`.
+
 ## CLI / Rex Workflow (`./sbx-rex`)
 
 ```bash
-# Spawn sandbox (private git clone recommended for unattended parallel runs)
-./sbx-rex up my-task /path/to/repo --clone
+# List available specialized profiles
+./sbx-rex profiles
+
+# Spawn specialized sandboxes
+./sbx-rex up my-task /path/to/repo --profile coding --clone
+./sbx-rex up market-scan --profile research
+./sbx-rex up audit-repo /path/to/repo --profile research --ro
+./sbx-rex up home-helper --profile family
+
+# Compose additional custom mixin kits
+./sbx-rex up custom-box --profile coding --kit ./path/to/extra-mixin
 
 # Open a session on this Mac attached to the sandbox (visible from iOS / remote via Tailscale)
 ./sbx-rex open my-task
