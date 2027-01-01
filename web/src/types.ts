@@ -1,4 +1,4 @@
-export type AgentType = "pi" | "omp" | "agy";
+export type AgentType = "pi";
 
 export type MessageStatus = "streaming" | "done" | "error" | "cancelled";
 export type RunStatus = "running" | "done" | "error" | "cancelled";
@@ -29,8 +29,6 @@ export interface SandboxRecord {
   model: string | null;
   working_dir: string | null;
   pi_session_id: string | null;
-  omp_session_id: string | null;
-  agy_conversation_id: string | null;
   created_at: number;
   updated_at: number;
 }

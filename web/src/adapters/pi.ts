@@ -9,11 +9,11 @@ import {
 } from "./types.ts";
 
 /**
- * Shared NDJSON parser for pi and omp (--mode json).
- * Both emit: session, message_update (thinking_delta/text_delta),
+ * NDJSON parser for pi (--mode json).
+ * Emits: session, message_update (thinking_delta/text_delta),
  * tool_execution_start/update/end, message_end, agent_end.
  */
-export function createPiLikeParser(): LineParser {
+export function createPiParser(): LineParser {
   let sawTextDelta = false;
   let lastAssistantText = "";
 
@@ -153,5 +153,5 @@ export const piAdapter: AgentAdapter = {
       }),
     };
   },
-  createParser: createPiLikeParser,
+  createParser: createPiParser,
 };

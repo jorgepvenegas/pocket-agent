@@ -146,7 +146,7 @@ export class TurnRunner {
         working_dir: opts.workingDir,
       });
 
-    const agent: AgentType = opts.agent ?? record.agent ?? "pi";
+    const agent: AgentType = "pi";
     const adapter = getAdapter(agent);
     const model =
       opts.model !== undefined
@@ -155,7 +155,7 @@ export class TurnRunner {
           ? record.model
           : adapter.defaultModel;
 
-    const existingSessionId = this.db.getSessionId(record, agent);
+    const existingSessionId = this.db.getSessionId(record);
     const runId = crypto.randomUUID();
     const spec = adapter.buildCommand({
       sessionId: existingSessionId,
@@ -165,7 +165,7 @@ export class TurnRunner {
     });
 
     if (spec.sessionId && spec.sessionId !== existingSessionId) {
-      this.db.setSessionId(opts.sandboxName, agent, spec.sessionId);
+      this.db.setSessionId(opts.sandboxName, spec.sessionId);
     }
 
     const userMessage = this.db.createMessage({
@@ -304,7 +304,7 @@ export class TurnRunner {
     const applyEvent = (evt: NormalizedEvent) => {
       switch (evt.type) {
         case "session":
-          this.db.setSessionId(active.sandboxName, active.agent, evt.sessionId);
+          this.db.setSessionId(active.sandboxName, evt.sessionId);
           break;
         case "thinking_delta":
           active.thinking += evt.delta;
@@ -380,11 +380,7 @@ export class TurnRunner {
                 ? (existing.args as Record<string, unknown>)
                 : null;
             const sourcePath =
-              typeof argsObj?.path === "string"
-                ? argsObj.path
-                : typeof argsObj?.Path === "string"
-                  ? argsObj.Path
-                  : undefined;
+              typeof argsObj?.path === "string" ? argsObj.path : undefined;
             const saved: ImageAttachment[] = [];
             for (const rawImg of evt.images) {
               try {
@@ -424,7 +420,7 @@ export class TurnRunner {
         }
         case "done":
           if (evt.sessionId) {
-            this.db.setSessionId(active.sandboxName, active.agent, evt.sessionId);
+            this.db.setSessionId(active.sandboxName, evt.sessionId);
           }
           if (evt.finalText && !active.content) {
             active.content = evt.finalText;
@@ -472,10 +468,7 @@ export class TurnRunner {
     };
 
     try {
-      if (
-        (active.agent === "pi" || active.agent === "omp") &&
-        isUnslothModel(active.model)
-      ) {
+      if (isUnslothModel(active.model)) {
         const unslothModelId = extractUnslothModelId(active.model!);
         const { alreadyLoaded, models } = await ensureUnslothModelLoaded(unslothModelId, {
           signal: active.abortController.signal,
@@ -495,7 +488,7 @@ export class TurnRunner {
             active.runId
           );
         }
-        // Ensure sandbox pi/omp configs and UNSLOTH_API_KEY placeholder are in sync
+        // Ensure sandbox pi config and UNSLOTH_API_KEY placeholder are in sync
         const syncModels = models.some((m) => m.id === unslothModelId)
           ? models
           : [...models, { id: unslothModelId, displayName: unslothModelId.split("/").pop() || unslothModelId }];

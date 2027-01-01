@@ -29,7 +29,7 @@ Commands:
   setup-github   Configure host-side GitHub token in sbx secret using host gh CLI
   sync-git       Sync host git user.name/email, SSH->HTTPS GitHub rewrite, and gh credential helper into a sandbox
   setup-unsloth  Configure host-side Unsloth Studio API key in sbx secret + allow loopback secret injection
-  sync-unsloth   Sync UNSLOTH_API_KEY placeholder and local Unsloth models into pi/omp configs inside an existing sandbox
+  sync-unsloth   Sync UNSLOTH_API_KEY placeholder and local Unsloth models into pi config inside an existing sandbox
 EOF
   exit 1
 }
@@ -285,7 +285,7 @@ PY
   fi
 
   sbx exec --no-progress "$name" python3 - "$UNSLOTH_SANDBOX_URL" "$models_json" <<'PY'
-import json, os, re, sys
+import json, os, sys
 
 sandbox_base = sys.argv[1].rstrip("/")
 models = json.loads(sys.argv[2])
@@ -294,7 +294,7 @@ if not models:
 
 base_v1 = f"{sandbox_base}/v1"
 
-# 1. Merge into ~/.pi/agent/models.json
+# Merge into ~/.pi/agent/models.json
 pi_path = os.path.expanduser("~/.pi/agent/models.json")
 os.makedirs(os.path.dirname(pi_path), exist_ok=True)
 pi_cfg = {}
@@ -333,61 +333,6 @@ providers["unsloth"] = {
 with open(pi_path, "w", encoding="utf-8") as f:
     json.dump(pi_cfg, f, indent=2)
     f.write("\n")
-
-# 2. Merge into ~/.omp/agent/models.yml
-omp_path = os.path.expanduser("~/.omp/agent/models.yml")
-os.makedirs(os.path.dirname(omp_path), exist_ok=True)
-
-def yaml_q(val: str) -> str:
-    return json.dumps(val)
-
-block_lines = [
-    "  unsloth:",
-    f"    baseUrl: {yaml_q(base_v1)}",
-    "    api: openai-completions",
-    "    apiKey: UNSLOTH_API_KEY",
-    "    authHeader: true",
-    "    models:",
-]
-for m in models:
-    reasoning = "true" if m.get("reasoning") is not False else "false"
-    input_yaml = "[text]" if m.get("vision") is False else "[text, image]"
-    ctx = int(m["contextWindow"]) if isinstance(m.get("contextWindow"), (int, float)) and m["contextWindow"] > 0 else 131072
-    block_lines.extend([
-        f"      - id: {yaml_q(m['id'])}",
-        f"        name: {yaml_q(m['name'])}",
-        f"        reasoning: {reasoning}",
-        f"        input: {input_yaml}",
-        f"        contextWindow: {ctx}",
-        "        maxTokens: 32768",
-        "        cost:",
-        "          input: 0",
-        "          output: 0",
-        "          cacheRead: 0",
-        "          cacheWrite: 0",
-    ])
-unsloth_block = "\n".join(block_lines) + "\n"
-
-existing = ""
-if os.path.exists(omp_path):
-    existing = open(omp_path, "r", encoding="utf-8").read()
-
-if not existing.strip():
-    new_yaml = "providers:\n" + unsloth_block
-elif re.search(r"(?m)^providers:\s*$", existing):
-    # Replace existing '  unsloth:' block under providers, or append under providers
-    pattern = re.compile(r"(?m)^  unsloth:\n(?:(?:    .*|[ \t]*)\n)*")
-    if pattern.search(existing):
-        new_yaml = pattern.sub(unsloth_block, existing, count=1)
-    else:
-        sep = "" if existing.endswith("\n") else "\n"
-        new_yaml = existing + sep + unsloth_block
-else:
-    sep = "" if existing.endswith("\n") else "\n"
-    new_yaml = existing + sep + "providers:\n" + unsloth_block
-
-with open(omp_path, "w", encoding="utf-8") as f:
-    f.write(new_yaml)
 PY
 }
 
@@ -498,7 +443,7 @@ case "$cmd" in
     [[ -n "$name" ]] || usage
     sync_env "$name"
     sync_unsloth "$name"
-    echo "Synced Unsloth env and pi/omp model configs for $name"
+    echo "Synced Unsloth env and pi model config for $name"
     ;;
 
   *)

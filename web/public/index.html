@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/app.css?v=4" />
+  <link rel="stylesheet" href="/app.css?v=5" />
 </head>
 <body>
   <div id="app" class="app">
@@ -111,15 +111,6 @@
             <input id="new-name" name="name" type="text" placeholder="Auto-generated if blank" autocomplete="off" autocapitalize="none" spellcheck="false" />
           </label>
 
-          <div class="field">
-            <span class="field-label">Agent</span>
-            <div id="new-agent-seg" class="segmented" role="radiogroup">
-              <button type="button" class="seg-btn active" data-agent="pi">pi</button>
-              <button type="button" class="seg-btn" data-agent="omp">omp</button>
-              <button type="button" class="seg-btn" data-agent="agy">agy</button>
-            </div>
-          </div>
-
           <label class="field">
             <span class="field-label">Model <span class="muted">(optional)</span></span>
             <input id="new-model" name="model" type="text" placeholder="deepseek/deepseek-flash" autocomplete="off" autocapitalize="none" spellcheck="false" />
@@ -203,18 +194,9 @@
           <button class="icon-btn" data-close="modal-menu" aria-label="Close">✕</button>
         </div>
         <div class="sheet-body form-stack">
-          <div class="field">
-            <span class="field-label">Active Agent</span>
-            <div id="menu-agent-seg" class="segmented" role="radiogroup">
-              <button type="button" class="seg-btn" data-agent="pi">pi</button>
-              <button type="button" class="seg-btn" data-agent="omp">omp</button>
-              <button type="button" class="seg-btn" data-agent="agy">agy</button>
-            </div>
-          </div>
-
           <label class="field">
             <span class="field-label">Model</span>
-            <input id="menu-model" type="text" placeholder="Default for agent" autocomplete="off" autocapitalize="none" spellcheck="false" />
+            <input id="menu-model" type="text" placeholder="deepseek/deepseek-flash" autocomplete="off" autocapitalize="none" spellcheck="false" />
             <div class="chip-row">
               <button type="button" class="chip" data-model-target="menu-model" data-model-val="deepseek/deepseek-flash">deepseek-flash</button>
               <button type="button" class="chip" data-model-target="menu-model" data-model-val="deepseek/deepseek-v4-pro">deepseek-v4-pro</button>
@@ -223,7 +205,7 @@
             <div id="menu-unsloth-chips" class="chip-row unsloth-chip-row hidden"></div>
           </label>
 
-          <button id="btn-save-settings" type="button" class="btn btn-primary btn-block">Save Agent Settings</button>
+          <button id="btn-save-settings" type="button" class="btn btn-primary btn-block">Save Model Settings</button>
 
           <div class="divider"></div>
 
@@ -255,6 +237,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="/app.js?v=4"></script>
+  <script type="module" src="/app.js?v=5"></script>
 </body>
 </html>

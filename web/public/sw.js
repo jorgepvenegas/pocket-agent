@@ -1,5 +1,5 @@
-const CACHE_NAME = "sbx-web-v5";
-const SHELL_ASSETS = ["/", "/app.css?v=4", "/app.js?v=4", "/manifest.webmanifest", "/icon.svg"];
+const CACHE_NAME = "sbx-web-v6";
+const SHELL_ASSETS = ["/", "/app.css?v=5", "/app.js?v=5", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

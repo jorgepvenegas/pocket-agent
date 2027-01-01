@@ -26,13 +26,14 @@ const PUBLIC_DIR = resolve(import.meta.dir, "../public");
 const PORT = Number(process.env.PORT || process.env.SBX_WEB_PORT || 4321);
 const HOST = process.env.HOST || process.env.SBX_WEB_HOST || "127.0.0.1";
 
-const VALID_AGENTS = new Set<AgentType>(["pi", "omp", "agy"]);
-
 function parseAgent(raw: unknown, fallback: AgentType = "pi"): AgentType {
-  if (typeof raw === "string" && VALID_AGENTS.has(raw as AgentType)) {
-    return raw as AgentType;
+  if (raw === undefined || raw === null || raw === "") {
+    return fallback;
   }
-  return fallback;
+  if (raw === "pi") {
+    return "pi";
+  }
+  throw new Error(`Unsupported agent: ${String(raw)}. Only 'pi' is supported.`);
 }
 
 function json(data: unknown, status = 200): Response {
@@ -175,7 +176,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         name: live.name,
         vmStatus: live.status || "unknown",
         runStatus: busy ? "busy" : "idle",
-        agent: rec?.agent ?? "pi",
+        agent: "pi",
         model: rec?.model ?? null,
         repoName: rec?.repo_name ?? null,
         repoPath: rec?.repo_path ?? null,

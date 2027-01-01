@@ -26,7 +26,7 @@ export type NormalizedEvent =
 export interface CommandSpec {
   /** Shell command to run inside the sandbox; expects prompt text on stdin. */
   remoteScript: string;
-  /** Session ID assigned up front (for pi/omp) or existing conversation ID (for agy). */
+  /** Session ID assigned up front for pi. */
   sessionId?: string;
 }
 

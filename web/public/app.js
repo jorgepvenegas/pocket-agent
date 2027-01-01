@@ -16,10 +16,8 @@ const state = {
   homeTimer: null,
   newForm: {
     cloneMode: true,
-    agent: "pi",
     creating: false,
   },
-  menuAgent: "pi",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -244,9 +242,7 @@ function renderMarkdown(raw, opts = {}) {
 function summarizeToolArgs(name, args) {
   if (!args || typeof args !== "object") return "";
   if (typeof args.command === "string") return args.command;
-  if (typeof args.CommandLine === "string") return args.CommandLine;
   if (typeof args.path === "string") return args.path;
-  if (typeof args.Path === "string") return args.Path;
   if (typeof args.query === "string") return args.query;
   const keys = Object.keys(args);
   if (!keys.length) return "";
@@ -454,15 +450,14 @@ async function loadUnslothModels() {
   } catch {
     state.unslothModels = [];
   }
-  renderUnslothChips("new-unsloth-chips", "new-model", state.newForm.agent);
-  renderUnslothChips("menu-unsloth-chips", "menu-model", state.menuAgent);
+  renderUnslothChips("new-unsloth-chips", "new-model");
+  renderUnslothChips("menu-unsloth-chips", "menu-model");
 }
 
-function renderUnslothChips(containerId, targetInputId, agent) {
+function renderUnslothChips(containerId, targetInputId) {
   const el = $(containerId);
   if (!el) return;
-  const supportsUnsloth = agent === "pi" || agent === "omp";
-  if (!supportsUnsloth || !state.unslothModels.length) {
+  if (!state.unslothModels.length) {
     el.classList.add("hidden");
     el.innerHTML = "";
     return;
@@ -497,12 +492,6 @@ function updateNewModeVisibility() {
   $("new-mode-wrap").classList.toggle("hidden", !hasRepo);
 }
 
-function syncNewModelPlaceholder() {
-  const input = $("new-model");
-  input.placeholder =
-    state.newForm.agent === "agy" ? "Default agy model" : "deepseek/deepseek-flash";
-}
-
 async function submitNewSandbox(e) {
   e.preventDefault();
   if (state.newForm.creating) return;
@@ -534,7 +523,6 @@ async function submitNewSandbox(e) {
       name: $("new-name").value.trim() || undefined,
       repoPath: $("new-repo").value || null,
       cloneMode: state.newForm.cloneMode,
-      agent: state.newForm.agent,
       model: $("new-model").value.trim() || undefined,
     };
 
@@ -1274,11 +1262,7 @@ async function runQuickExec(e) {
 
 function openMenuModal() {
   if (!state.currentSandbox) return;
-  state.menuAgent = state.currentSandbox.agent || "pi";
   $("menu-model").value = state.currentSandbox.model || "";
-  $("menu-agent-seg").querySelectorAll(".seg-btn").forEach((b) => {
-    b.classList.toggle("active", b.getAttribute("data-agent") === state.menuAgent);
-  });
   $("modal-menu").classList.remove("hidden");
   void loadUnslothModels();
 }
@@ -1293,7 +1277,6 @@ async function saveSandboxSettings() {
       {
         method: "PATCH",
         body: JSON.stringify({
-          agent: state.menuAgent,
           model: $("menu-model").value.trim() || null,
         }),
       }
@@ -1301,7 +1284,7 @@ async function saveSandboxSettings() {
     state.currentSandbox = sandbox;
     renderChatHeader();
     closeModal("modal-menu");
-    showToast(`Switched to ${sandbox.agent}`);
+    showToast(sandbox.model ? `Model set to ${sandbox.model}` : "Reset to default model");
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -1426,27 +1409,6 @@ function init() {
       document.querySelectorAll("#new-mode-wrap .seg-btn").forEach((b) =>
         b.classList.toggle("active", b === btn)
       );
-    });
-  });
-
-  document.querySelectorAll("#new-agent-seg .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.newForm.agent = btn.getAttribute("data-agent");
-      document.querySelectorAll("#new-agent-seg .seg-btn").forEach((b) =>
-        b.classList.toggle("active", b === btn)
-      );
-      syncNewModelPlaceholder();
-      renderUnslothChips("new-unsloth-chips", "new-model", state.newForm.agent);
-    });
-  });
-
-  document.querySelectorAll("#menu-agent-seg .seg-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.menuAgent = btn.getAttribute("data-agent");
-      document.querySelectorAll("#menu-agent-seg .seg-btn").forEach((b) =>
-        b.classList.toggle("active", b === btn)
-      );
-      renderUnslothChips("menu-unsloth-chips", "menu-model", state.menuAgent);
     });
   });
 

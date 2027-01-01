@@ -95,8 +95,6 @@ export class StateDB {
         model TEXT,
         working_dir TEXT,
         pi_session_id TEXT,
-        omp_session_id TEXT,
-        agy_conversation_id TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -155,6 +153,9 @@ export class StateDB {
     if (!msgCols.includes("images_json")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN images_json TEXT NOT NULL DEFAULT '[]';");
     }
+
+    // Normalize any legacy sandbox rows previously set to removed agents (omp/agy)
+    this.db.exec("UPDATE sandboxes SET agent = 'pi' WHERE agent != 'pi';");
   }
 
   recoverStaleRuns(): void {
@@ -211,8 +212,8 @@ export class StateDB {
         .query(
           `INSERT INTO sandboxes (
             name, repo_path, repo_name, clone_mode, agent, model, working_dir,
-            pi_session_id, omp_session_id, agy_conversation_id, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            pi_session_id, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           input.name,
@@ -222,8 +223,6 @@ export class StateDB {
           input.agent ?? "pi",
           input.model ?? null,
           input.working_dir ?? null,
-          null,
-          null,
           null,
           now,
           now
@@ -294,22 +293,14 @@ export class StateDB {
     return this.getSandbox(name);
   }
 
-  setSessionId(name: string, agent: AgentType, sessionId: string): void {
-    const col =
-      agent === "pi"
-        ? "pi_session_id"
-        : agent === "omp"
-          ? "omp_session_id"
-          : "agy_conversation_id";
+  setSessionId(name: string, sessionId: string): void {
     this.db
-      .query(`UPDATE sandboxes SET ${col} = ?, updated_at = ? WHERE name = ?`)
+      .query("UPDATE sandboxes SET pi_session_id = ?, updated_at = ? WHERE name = ?")
       .run(sessionId, Date.now(), name);
   }
 
-  getSessionId(record: SandboxRecord, agent: AgentType): string | null {
-    if (agent === "pi") return record.pi_session_id;
-    if (agent === "omp") return record.omp_session_id;
-    return record.agy_conversation_id;
+  getSessionId(record: SandboxRecord): string | null {
+    return record.pi_session_id;
   }
 
   touchSandbox(name: string): void {

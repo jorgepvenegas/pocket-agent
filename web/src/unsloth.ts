@@ -111,64 +111,6 @@ export function buildPiModelsConfig(
   return `${JSON.stringify(cfg, null, 2)}\n`;
 }
 
-export function buildOmpModelsConfig(
-  existingYaml: string | null,
-  models: UnslothModelConfigInput[],
-  sandboxBaseUrl: string = UNSLOTH_SANDBOX_URL
-): string {
-  const baseV1 = `${sandboxBaseUrl.replace(/\/+$/, "")}/v1`;
-  const lines = [
-    `  ${UNSLOTH_PROVIDER}:`,
-    `    baseUrl: ${JSON.stringify(baseV1)}`,
-    "    api: openai-completions",
-    "    apiKey: UNSLOTH_API_KEY",
-    "    authHeader: true",
-    "    models:",
-  ];
-
-  for (const m of models) {
-    const name = m.displayName || m.id.split("/").pop() || m.id;
-    const reasoning = m.reasoning !== false;
-    const contextWindow =
-      typeof m.contextWindow === "number" && m.contextWindow > 0
-        ? m.contextWindow
-        : 131072;
-    const inputList = m.vision === false ? ["text"] : ["text", "image"];
-    lines.push(
-      `      - id: ${JSON.stringify(m.id)}`,
-      `        name: ${JSON.stringify(name)}`,
-      `        reasoning: ${reasoning ? "true" : "false"}`,
-      `        input: [${inputList.join(", ")}]`,
-      `        contextWindow: ${contextWindow}`,
-      "        maxTokens: 32768",
-      "        cost:",
-      "          input: 0",
-      "          output: 0",
-      "          cacheRead: 0",
-      "          cacheWrite: 0"
-    );
-  }
-
-  const block = `${lines.join("\n")}\n`;
-  const existing = existingYaml ?? "";
-
-  if (!existing.trim()) {
-    return `providers:\n${block}`;
-  }
-
-  if (/^providers:\s*$/m.test(existing)) {
-    const blockRe = new RegExp(`^  ${UNSLOTH_PROVIDER}:\\n(?:(?:    .*|[ \\t]*)\\n)*`, "m");
-    if (blockRe.test(existing)) {
-      return existing.replace(blockRe, block);
-    }
-    const sep = existing.endsWith("\n") ? "" : "\n";
-    return `${existing}${sep}${block}`;
-  }
-
-  const sep = existing.endsWith("\n") ? "" : "\n";
-  return `${existing}${sep}providers:\n${block}`;
-}
-
 let cachedPythonToken: { value: string; expiresAt: number } | null = null;
 
 export async function getHostUnslothToken(opts?: {
@@ -396,7 +338,7 @@ async function lookupUnslothPlaceholder(): Promise<string> {
 }
 
 const REMOTE_SYNC_PY = `
-import json, os, re, shlex, sys
+import json, os, shlex, sys
 
 sandbox_base = sys.argv[1].rstrip("/")
 placeholder = sys.argv[2]
@@ -455,54 +397,6 @@ providers["unsloth"] = {
 with open(pi_path, "w", encoding="utf-8") as f:
     json.dump(pi_cfg, f, indent=2)
     f.write("\\n")
-
-omp_path = os.path.expanduser("~/.omp/agent/models.yml")
-os.makedirs(os.path.dirname(omp_path), exist_ok=True)
-
-block_lines = [
-    "  unsloth:",
-    f"    baseUrl: {json.dumps(base_v1)}",
-    "    api: openai-completions",
-    "    apiKey: UNSLOTH_API_KEY",
-    "    authHeader: true",
-    "    models:",
-]
-for m in models:
-    name = m.get("displayName") or m["id"].split("/")[-1]
-    reasoning = "true" if m.get("reasoning") is not False else "false"
-    input_yaml = "[text]" if m.get("vision") is False else "[text, image]"
-    ctx = int(m["contextWindow"]) if isinstance(m.get("contextWindow"), (int, float)) and m["contextWindow"] > 0 else 131072
-    block_lines.extend([
-        f"      - id: {json.dumps(m['id'])}",
-        f"        name: {json.dumps(name)}",
-        f"        reasoning: {reasoning}",
-        f"        input: {input_yaml}",
-        f"        contextWindow: {ctx}",
-        "        maxTokens: 32768",
-        "        cost:",
-        "          input: 0",
-        "          output: 0",
-        "          cacheRead: 0",
-        "          cacheWrite: 0",
-    ])
-unsloth_block = "\\n".join(block_lines) + "\\n"
-
-existing_yaml = open(omp_path, "r", encoding="utf-8").read() if os.path.exists(omp_path) else ""
-if not existing_yaml.strip():
-    new_yaml = "providers:\\n" + unsloth_block
-elif re.search(r"(?m)^providers:\\s*$", existing_yaml):
-    pattern = re.compile(r"(?m)^  unsloth:\\n(?:(?:    .*|[ \\t]*)\\n)*")
-    if pattern.search(existing_yaml):
-        new_yaml = pattern.sub(unsloth_block, existing_yaml, count=1)
-    else:
-        sep = "" if existing_yaml.endswith("\\n") else "\\n"
-        new_yaml = existing_yaml + sep + unsloth_block
-else:
-    sep = "" if existing_yaml.endswith("\\n") else "\\n"
-    new_yaml = existing_yaml + sep + "providers:\\n" + unsloth_block
-
-with open(omp_path, "w", encoding="utf-8") as f:
-    f.write(new_yaml)
 `;
 
 export async function syncUnslothToSandbox(

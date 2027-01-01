@@ -1,9 +1,9 @@
 # syntax=docker/sandbox-kit:3
 schemaVersion: "3"
-displayName: Unified Agents (agy, omp, pi)
+displayName: Pi Agent Sandbox
 description: >-
-  Unified shell-docker sandbox with Google Antigravity (agy), oh-my-pi (omp),
-  and Earendil Works pi preinstalled for unattended autonomous coding runs.
+  shell-docker sandbox with Earendil Works pi preinstalled for unattended
+  autonomous coding runs.
 kind: workload
 version: "0.1.0"
 
@@ -29,9 +29,9 @@ capabilities:
       content: |
         ## Sandbox Environment
 
-        Unified autonomous coding sandbox on shell-docker (bash, git, apt,
+        Autonomous coding sandbox on shell-docker (bash, git, apt,
         Docker compose/buildx, curl, gh, jq, make, gcc, Python 3, Node/npm)
-        with `agy`, `omp`, and `pi` installed in `/usr/local/bin`.
+        with `pi` installed in `/usr/local/bin`.
 
         ## GitHub CLI (`gh`) & Creating Repositories
 
@@ -72,16 +72,16 @@ capabilities:
           with tap-to-zoom.
         - **Never** inline raw `data:image/...;base64,...` strings in Markdown text;
           always reference the saved file path instead.
-        - Reading an image with `read` / `read_file` lets you inspect it visually
+        - Reading an image with `read` lets you inspect it visually
           (and `sbx-web` also surfaces `read` image tool outputs), but always include
           explicit `![alt](/path/to/image.png)` Markdown links in your final reply so
-          images appear in context across all agents (`pi`, `omp`, `agy`).
+          images appear in context.
 
         ### Receiving images from the user
         - Images attached by the user in `sbx-web` are uploaded into `/tmp/sbx-uploads/`
           and listed in the prompt as `[Attached image: /tmp/sbx-uploads/...]`.
-        - Use your file-reading tool (`read` / `read_file`) on those paths to inspect
-          user-provided screenshots or photos.
+        - Use your `read` tool on those paths to inspect user-provided screenshots
+          or photos.
 
         ### Headless browser screenshots (Playwright / Chromium)
         - If capturing WebGL/WebGL2 pages in headless Chromium inside this sandbox,

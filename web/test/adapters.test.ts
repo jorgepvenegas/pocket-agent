@@ -3,8 +3,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agyAdapter } from "../src/adapters/agy.ts";
-import { ompAdapter } from "../src/adapters/omp.ts";
 import { piAdapter } from "../src/adapters/pi.ts";
 import { shellQuote, type NormalizedEvent } from "../src/adapters/types.ts";
 import { StateDB } from "../src/db.ts";
@@ -18,7 +16,6 @@ import {
 } from "../src/sbx.ts";
 import { createServer } from "../src/server.ts";
 import {
-  buildOmpModelsConfig,
   buildPiModelsConfig,
   ensureUnslothModelLoaded,
   extractUnslothModelId,
@@ -39,7 +36,7 @@ function parseFixture(filename: string, adapter: { createParser: () => { parseLi
   return events;
 }
 
-describe("Agent adapters", () => {
+describe("pi adapter", () => {
   test("pi parser extracts session, tool lifecycle, text deltas, and done", () => {
     const events = parseFixture("pi.ndjson", piAdapter);
     expect(events.find((e) => e.type === "session")).toEqual({
@@ -73,74 +70,18 @@ describe("Agent adapters", () => {
     expect(events.some((e) => e.type === "done")).toBe(true);
   });
 
-  test("omp parser extracts thinking deltas, tool calls, and text", () => {
-    const events = parseFixture("omp.ndjson", ompAdapter);
-    expect(events.find((e) => e.type === "session")).toEqual({
-      type: "session",
-      sessionId: "22222222-2222-4222-8222-222222222222",
-    });
-
-    const thinking = events
-      .filter(
-        (e): e is Extract<NormalizedEvent, { type: "thinking_delta" }> => e.type === "thinking_delta"
-      )
-      .map((e) => e.delta)
-      .join("");
-    expect(thinking).toBe("The user wants me to run pwd.");
-
-    const text = events
-      .filter((e): e is Extract<NormalizedEvent, { type: "text_delta" }> => e.type === "text_delta")
-      .map((e) => e.delta)
-      .join("");
-    expect(text).toBe("The current working directory is /home/agent/workspace.");
-    expect(events.some((e) => e.type === "tool_end")).toBe(true);
-    expect(events.some((e) => e.type === "done")).toBe(true);
-  });
-
-  test("agy parser extracts conversation_id, tool steps, text deltas, and result", () => {
-    const events = parseFixture("agy.ndjson", agyAdapter);
-    expect(events.find((e) => e.type === "session")).toEqual({
-      type: "session",
-      sessionId: "aaaa1509-907a-47f9-922f-2b79afa8368b",
-    });
-
-    const toolStart = events.find((e) => e.type === "tool_start");
-    expect(toolStart).toEqual({
-      type: "tool_start",
-      id: "agy-step-2",
-      name: "run_command",
-      args: { CommandLine: "pwd" },
-    });
-
-    const toolEnd = events.find((e) => e.type === "tool_end");
-    expect(toolEnd).toMatchObject({
-      type: "tool_end",
-      id: "agy-step-2",
-      name: "run_command",
-      isError: false,
-      durationMs: 244,
-    });
-
-    const text = events
-      .filter((e): e is Extract<NormalizedEvent, { type: "text_delta" }> => e.type === "text_delta")
-      .map((e) => e.delta)
-      .join("");
-    expect(text).toBe("The current working directory is /home/agent/workspace.\n");
-    expect(events.some((e) => e.type === "done")).toBe(true);
-  });
-
-  test("agy parser handles failed result status", () => {
-    const parser = agyAdapter.createParser();
+  test("pi parser extracts thinking deltas", () => {
+    const parser = piAdapter.createParser();
     const events = parser.parseLine(
       JSON.stringify({
-        event: "result",
-        result: { status: "ERROR", error: "Not authenticated" },
+        type: "message_update",
+        assistantMessageEvent: { type: "thinking_delta", delta: "Checking cwd." },
       })
     );
-    expect(events).toEqual([{ type: "error", message: "Not authenticated" }]);
+    expect(events).toEqual([{ type: "thinking_delta", delta: "Checking cwd." }]);
   });
 
-  test("command builders include session, model, and prompt safety", () => {
+  test("command builder includes session, model, and prompt safety", () => {
     const piCmd = piAdapter.buildCommand({
       sessionId: "11111111-1111-4111-8111-111111111111",
       model: "deepseek/deepseek-v4-pro",
@@ -150,26 +91,9 @@ describe("Agent adapters", () => {
     expect(piCmd.remoteScript).toContain("pi -p --mode json --session-id '11111111-1111-4111-8111-111111111111'");
     expect(piCmd.remoteScript).toContain("--model 'deepseek/deepseek-v4-pro'");
     expect(piCmd.remoteScript).toContain('-- "$PROMPT" </dev/null');
-
-    const ompCmd = ompAdapter.buildCommand({
-      sessionId: "22222222-2222-4222-8222-222222222222",
-      model: null,
-      workingDir: "/home/agent/workspace",
-      runId: "run2",
-    });
-    expect(ompCmd.remoteScript).toContain("omp -p --mode=json --session-id='22222222-2222-4222-8222-222222222222'");
-    expect(ompCmd.remoteScript).toContain("--model='deepseek/deepseek-flash'");
-
-    const agyCmd = agyAdapter.buildCommand({
-      sessionId: "conv-123",
-      model: null,
-      workingDir: "/home/agent/workspace",
-      runId: "run3",
-    });
-    expect(agyCmd.remoteScript).toContain("agy --dangerously-skip-permissions --output-format stream-json --conversation='conv-123' -p=\"$PROMPT\"");
   });
 
-  test("pi/omp parser extracts image blocks from tool_execution_end results", () => {
+  test("pi parser extracts image blocks from tool_execution_end results", () => {
     const parser = piAdapter.createParser();
     const tinyPngB64 =
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -216,13 +140,9 @@ describe("StateDB & helpers", () => {
       });
       expect(sbx.name).toBe("demo-box");
 
-      db.setSessionId("demo-box", "pi", "pi-sess-1");
-      db.setSessionId("demo-box", "omp", "omp-sess-1");
-      db.setSessionId("demo-box", "agy", "agy-conv-1");
+      db.setSessionId("demo-box", "pi-sess-1");
       const updated = db.getSandbox("demo-box")!;
-      expect(db.getSessionId(updated, "pi")).toBe("pi-sess-1");
-      expect(db.getSessionId(updated, "omp")).toBe("omp-sess-1");
-      expect(db.getSessionId(updated, "agy")).toBe("agy-conv-1");
+      expect(db.getSessionId(updated)).toBe("pi-sess-1");
 
       const msg = db.createMessage({
         sandbox_name: "demo-box",
@@ -344,6 +264,14 @@ describe("StateDB & helpers", () => {
       const manifest = await handleRequest(new Request("http://localhost/manifest.webmanifest"));
       expect(manifest.status).toBe(200);
 
+      const badAgent = await handleRequest(
+        new Request("http://localhost/api/sandboxes", {
+          method: "POST",
+          body: JSON.stringify({ name: "bad-agent-box", agent: "omp" }),
+        })
+      );
+      expect(badAgent.status).toBe(400);
+
       const badPrompt = await handleRequest(
         new Request("http://localhost/api/sandboxes/demo/messages", {
           method: "POST",
@@ -420,12 +348,28 @@ describe("StateDB & helpers", () => {
       db.close();
     }
 
-    // Verify legacy DB without images_json migrates cleanly
+    // Verify legacy DB without images_json and with removed agents migrates cleanly
     const tmpDir = mkdtempSync(join(tmpdir(), "sbx-web-test-"));
     const legacyPath = join(tmpDir, "state.db");
     try {
       const legacy = new Database(legacyPath, { create: true });
       legacy.exec(`
+        CREATE TABLE sandboxes (
+          name TEXT PRIMARY KEY,
+          repo_path TEXT,
+          repo_name TEXT,
+          clone_mode INTEGER NOT NULL DEFAULT 1,
+          agent TEXT NOT NULL DEFAULT 'pi',
+          model TEXT,
+          working_dir TEXT,
+          pi_session_id TEXT,
+          omp_session_id TEXT,
+          agy_conversation_id TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO sandboxes (name, agent, created_at, updated_at)
+        VALUES ('old-box', 'omp', 1, 1);
         CREATE TABLE messages (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           sandbox_name TEXT NOT NULL,
@@ -446,6 +390,7 @@ describe("StateDB & helpers", () => {
 
       const migrated = new StateDB(legacyPath);
       try {
+        expect(migrated.getSandbox("old-box")?.agent).toBe("pi");
         const m = migrated.createMessage({
           sandbox_name: "demo",
           role: "user",
@@ -504,32 +449,6 @@ describe("Unsloth integration", () => {
       reasoning: false,
       contextWindow: 65536,
     });
-  });
-
-  test("buildOmpModelsConfig preserves existing providers, replaces unsloth block, and sets input modalities", () => {
-    const existing = [
-      "providers:",
-      "  lm-studio:",
-      "    baseUrl: http://127.0.0.1:1234/v1",
-      "    api: openai-completions",
-      "  unsloth:",
-      "    baseUrl: http://old/v1",
-      "    api: openai-completions",
-      "",
-    ].join("\n");
-
-    const out = buildOmpModelsConfig(existing, [
-      { id: "unsloth/Qwen4-35B-A3B-MLX-4bit", displayName: "Qwen4-35B-A3B-MLX-4bit", vision: true },
-      { id: "unsloth/text-only", displayName: "text-only", vision: false },
-    ]);
-    expect(out).toContain("lm-studio:");
-    expect(out).not.toContain("http://old/v1");
-    expect(out).toContain('baseUrl: "http://host.docker.internal:8888/v1"');
-    expect(out).toContain("apiKey: UNSLOTH_API_KEY");
-    expect(out).toContain("authHeader: true");
-    expect(out).toContain('id: "unsloth/Qwen4-35B-A3B-MLX-4bit"');
-    expect(out).toContain("input: [text, image]");
-    expect(out).toContain("input: [text]");
   });
 
   test("listUnslothModels and ensureUnslothModelLoaded auto-load unloaded models", async () => {

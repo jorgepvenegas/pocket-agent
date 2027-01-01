@@ -1,7 +1,7 @@
 {
   "name": "sbx — Sandbox Chat",
   "short_name": "sbx",
-  "description": "Mobile-first chat UI for Docker Sandboxes running pi, omp, and agy.",
+  "description": "Mobile-first chat UI for Docker Sandboxes running pi.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
