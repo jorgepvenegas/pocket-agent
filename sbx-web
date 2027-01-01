@@ -16,6 +16,7 @@ mkdir -p "$CACHE_DIR"
 usage() {
   cat <<'EOF'
 Usage:
+  ./sbx-web build                Build the SolidJS frontend bundle into web/dist/
   ./sbx-web start [--serve]      Start sbx-web server in background (optionally enable tailscale serve)
   ./sbx-web stop                 Stop background sbx-web server
   ./sbx-web restart [--serve]    Restart background sbx-web server
@@ -76,11 +77,32 @@ find_node() {
   exit 1
 }
 
+build_ui() {
+  local node_bin node_dir npm_bin
+  node_bin="$(find_node)"
+  node_dir="$(dirname "$node_bin")"
+  npm_bin="$(PATH="${node_dir}:${PATH}" command -v npm 2>/dev/null || true)"
+  if [[ -z "$npm_bin" ]]; then
+    echo "Error: npm not found alongside $node_bin or in PATH" >&2
+    exit 1
+  fi
+  echo "Building sbx-web frontend..."
+  PATH="${node_dir}:${PATH}" "$npm_bin" --prefix "$WEB_DIR" run build
+}
+
+ensure_ui_built() {
+  if [[ ! -f "$WEB_DIR/dist/index.html" ]]; then
+    build_ui
+  fi
+}
+
 start_server() {
   if is_running; then
     echo "sbx-web is already running (pid $(cat "$PID_FILE")) at http://${HOST}:${PORT}"
     return 0
   fi
+
+  ensure_ui_built
 
   local node_bin
   node_bin="$(find_node)"
@@ -219,6 +241,8 @@ tailscale_serve() {
 }
 
 install_launchd() {
+  ensure_ui_built
+
   local node_bin
   node_bin="$(find_node)"
   local node_dir
@@ -279,6 +303,9 @@ cmd="${1:-}"
 shift || usage
 
 case "$cmd" in
+  build)
+    build_ui
+    ;;
   start)
     serve_flag="0"
     if [[ "${1:-}" == "--serve" ]]; then serve_flag="1"; fi

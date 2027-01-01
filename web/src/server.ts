@@ -5,7 +5,7 @@ import {
   type Server as HttpServer,
   type ServerResponse,
 } from "node:http";
-import { basename, resolve } from "node:path";
+import { basename, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { MutableModels } from "@earendil-works/pi-ai/models";
@@ -45,7 +45,7 @@ import { listConfiguredProviders } from "./secrets.ts";
 import type { AgentType, SandboxSummary } from "./types.ts";
 import { listUnslothModels } from "./unsloth.ts";
 
-const PUBLIC_DIR = resolve(import.meta.dirname, "../public");
+const DIST_DIR = resolve(import.meta.dirname, "../dist");
 const PORT = Number(process.env.PORT || process.env.SBX_WEB_PORT || 4321);
 const HOST = process.env.HOST || process.env.SBX_WEB_HOST || "127.0.0.1";
 
@@ -85,16 +85,18 @@ const MIME_TYPES: Record<string, string> = {
   ".js": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
   ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
 };
 
 function serveStatic(pathname: string): Response | null {
   const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  const fullPath = resolve(PUBLIC_DIR, rel);
-  if (!fullPath.startsWith(PUBLIC_DIR)) {
+  const fullPath = resolve(DIST_DIR, rel);
+  if (!fullPath.startsWith(DIST_DIR + sep) && fullPath !== DIST_DIR) {
     return new Response("Forbidden", { status: 403 });
   }
   if (!existsSync(fullPath)) return null;
@@ -103,12 +105,18 @@ function serveStatic(pathname: string): Response | null {
   } catch {
     return null;
   }
-  const ext = fullPath.slice(fullPath.lastIndexOf("."));
+  const normalizedRel = fullPath.slice(DIST_DIR.length + 1);
+  const dotIdx = fullPath.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? fullPath.slice(dotIdx) : "";
   const contentType = MIME_TYPES[ext] || "application/octet-stream";
-  const cacheControl =
-    ext === ".svg" || ext === ".png" || ext === ".ico"
-      ? "public, max-age=3600"
-      : "no-cache, no-store, must-revalidate";
+  let cacheControl: string;
+  if (normalizedRel.startsWith(`assets${sep}`) || normalizedRel.startsWith("assets/")) {
+    cacheControl = "public, max-age=31536000, immutable";
+  } else if (ext === ".svg" || ext === ".png" || ext === ".ico" || ext === ".woff2") {
+    cacheControl = "public, max-age=3600";
+  } else {
+    cacheControl = "no-cache, no-store, must-revalidate";
+  }
   const bytes = readFileSync(fullPath);
   return new Response(bytes, {
     headers: {
@@ -1105,6 +1113,16 @@ export async function createServer(serverOpts?: CreateServerOptions) {
         if (!pathname.startsWith("/api/")) {
           const indexResp = serveStatic("/index.html");
           if (indexResp) return indexResp;
+          return new Response(
+            "sbx-web frontend is not built. Run './sbx-web build' or 'cd web && npm run build'.",
+            {
+              status: 503,
+              headers: {
+                "Content-Type": "text/plain; charset=utf-8",
+                "Cache-Control": "no-store",
+              },
+            }
+          );
         }
       }
 

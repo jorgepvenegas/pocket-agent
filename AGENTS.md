@@ -19,8 +19,8 @@ Run unattended autonomous **`pi`** coding agent runs inside isolated local micro
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)
 * `kits/<id>/` — Composable `sbx` v3 **mixin kits** (`kind: mixin`, currently `coding`, `research`, `family`). Each folder holds `<id>.yaml`, `<id>.dockerfile` (`FROM scratch` overlay staging skills under `/usr/local/share/sbx-profiles/<id>/skills/` and optional helper scripts under `/usr/local/bin/`), and `profile.json` metadata auto-discovered by both `sbx-rex` and `sbx-web`.
 * `sbx-rex` — Host lifecycle wrapper (`up` with `--profile`/`--kit`/`--clone`/`--ro`, `profiles`, `open`, `keepalive`, `down`, `setup-github`, `sync-git`, `setup-unsloth`, `sync-unsloth`).
-* `sbx-web` — Host wrapper for the Node 24 (`>=22.19`) mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `setup-keys`, `install-launchd`, `uninstall-launchd`).
-* `web/` — Node 24 (`node:http`, `node:sqlite`, `node:test`) backend powered by `@earendil-works/pi-durable` + `@earendil-works/pi-env` + `@earendil-works/pi-mcp` (`pi-web-access-mcp`) and vanilla mobile-first PWA frontend (`web/src/{server,durable,host-db,projection,env-pool,models,secrets,context,profiles,sbx,ports,unsloth,media,types}.ts`, `web/src/extensions/{sbx-context,web-access,unsloth-autoload,orchestrator}.ts`, `web/public/*`, `web/test/{durable,host,orchestrator,ports}.test.ts`). Persists host state outside the repo at `~/.cache/sbx-web/durable.sqlite`, `~/.cache/sbx-web/host.sqlite`, and `~/.cache/sbx-web/media/`.
+* `sbx-web` — Host wrapper for the Node 24 (`>=22.19`) mobile web chat PWA (`build`, `start`, `stop`, `restart`, `status`, `logs`, `serve`, `setup-keys`, `install-launchd`, `uninstall-launchd`).
+* `web/` — Node 24 (`node:http`, `node:sqlite`, `node:test`) backend powered by `@earendil-works/pi-durable` + `@earendil-works/pi-env` + `@earendil-works/pi-mcp` (`pi-web-access-mcp`) and SolidJS 1.9 + Tailwind CSS v4 + shadcn/Kobalte mobile-first PWA frontend under `web/ui/` built by Vite into `web/dist/` (with PWA icons, manifest, and service worker in `web/public/`) (`web/src/{server,durable,host-db,projection,env-pool,models,secrets,context,profiles,sbx,ports,unsloth,media,types}.ts`, `web/src/extensions/{sbx-context,web-access,unsloth-autoload,orchestrator}.ts`, `web/ui/*`, `web/public/*`, `web/test/{durable,host,orchestrator,ports}.test.ts`). Persists host state outside the repo at `~/.cache/sbx-web/durable.sqlite`, `~/.cache/sbx-web/host.sqlite`, and `~/.cache/sbx-web/media/`.
 * `README.md` — Short operator quick-reference.
 
 ## Host Prerequisites & Current State
@@ -45,8 +45,8 @@ Run unattended autonomous **`pi`** coding agent runs inside isolated local micro
 ## Common Verification Commands
 
 ```bash
-# Run web TypeScript check and Node 24 unit/integration tests
-cd web && npm run typecheck && npm test
+# Run web TypeScript check, Vite build, and backend + UI tests
+cd web && npm run typecheck && npm run build && npm test && npm run test:ui
 
 # Start/check/stop the mobile web chat PWA
 ./sbx-web start && ./sbx-web status && ./sbx-web stop
