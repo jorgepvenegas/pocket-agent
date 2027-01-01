@@ -24,6 +24,7 @@ Open the Tailscale HTTPS URL in iPhone Safari → **Share → Add to Home Screen
 * **Disconnect-safe streaming:** agent runs live on the MacBook and persist to `~/.cache/sbx-web/state.db`, so locking your phone never interrupts a turn.
 * **Diff & Git drawer:** inspect `git status`, commits ahead, colored unified `git diff`, and tap **Fetch to Mac** (`git fetch sandbox-<name>`) for `--clone` sandboxes.
 * **Logs & Shell drawer:** inspect raw stderr/logs or run quick one-off shell commands inside the sandbox.
+* **GitHub (`git` + `gh`):** run `./sbx-rex setup-github` once to bind the host `gh` token via `sbx secret` (never stored inside the VM). `./sbx-rex up` automatically syncs your host `git` `user.name`/`user.email`, rewrites `git@github.com:` remotes to HTTPS for `sbx` proxy auth, and runs `gh auth setup-git` (works across Rex, SSH, and `sbx-web`).
 * **Local Unsloth Studio inference (`pi` & `omp`):** run `./sbx-rex setup-unsloth` once to store a host-side `UNSLOTH_API_KEY` in `sbx secret` (never inside the VM). Local Unsloth models on `127.0.0.1:8888` appear as quick-pick chips in `sbx-web` (for `pi` and `omp`), auto-sync into `~/.pi/agent/models.json` and `~/.omp/agent/models.yml` pointing at `http://host.docker.internal:8888/v1`, and **auto-load** on demand when you send a prompt. Both `pi` (via preinstalled `pi-web-access`) and `omp` (built-in `web_search`) support keyless web search out of the box.
 
 ## CLI / Rex Workflow (`./sbx-rex`)

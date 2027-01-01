@@ -19,7 +19,7 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
   * `omp` (`https://omp.sh/install`, `--binary` → `/usr/local/bin/omp`)
   * `agy` (`https://antigravity.google/cli/install.sh` → `/usr/local/bin/agy`)
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)
-* `sbx-rex` — Host lifecycle wrapper (`up`, `open`, `keepalive`, `down`, `setup-unsloth`, `sync-unsloth`).
+* `sbx-rex` — Host lifecycle wrapper (`up`, `open`, `keepalive`, `down`, `setup-github`, `sync-git`, `setup-unsloth`, `sync-unsloth`).
 * `sbx-web` — Host wrapper for the mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `install-launchd`).
 * `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,sbx,runner,unsloth}.ts`, `web/src/adapters/{pi,omp,agy}.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db`.
 * `README.md` — Short operator quick-reference.
@@ -28,7 +28,7 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
 
 * **Buildx:** Local v3 kit builds require a `docker-container` Buildx driver (currently configured as `sbx-builder`, set active). The default `docker` driver fails with `OCI exporter is not supported`.
 * **SSH:** `sbx setup ssh` manages `~/.ssh/config` for `*.sbx` via `sandboxd.sock`.
-* **Secrets:** DeepSeek (`DEEPSEEK_API_KEY` for `api.deepseek.com`) and local Unsloth Studio (`UNSLOTH_API_KEY` for `host.docker.internal, localhost`, with `sbx settings set secret.allowPlaintextHTTP localhost`) are configured in `sbx secret`. Never hardcode or copy raw secrets into the repo or sandbox filesystem—always use `sbx secret` (and host-only `~/.cache/sbx-rex/unsloth.key` for host-side `sbx-web` / `sbx-rex` Unsloth API calls).
+* **Secrets:** GitHub (`github` service secret via `./sbx-rex setup-github`, dynamically resolved via `/opt/homebrew/bin/gh auth token`), DeepSeek (`DEEPSEEK_API_KEY` for `api.deepseek.com`), and local Unsloth Studio (`UNSLOTH_API_KEY` for `host.docker.internal, localhost`, with `sbx settings set secret.allowPlaintextHTTP localhost`) are configured in `sbx secret`. Never hardcode or copy raw secrets into the repo or sandbox filesystem—always use `sbx secret` (and host-only `~/.cache/sbx-rex/unsloth.key` for host-side `sbx-web` / `sbx-rex` Unsloth API calls). `./sbx-rex up` (and `sync-git`) syncs host git `user.name`/`user.email`, rewrites `git@github.com:` / `ssh://git@github.com/` to `https://github.com/`, and configures `gh auth setup-git` so SSH-origin repos work over HTTPS proxy auth without exposing host SSH keys.
 * **Rex Tailscale:** The Mac's Rex server already runs built-in Tailscale (`https://pro-rex.tail76a656.ts.net`); the standalone macOS Tailscale app does not need to be running on the host.
 
 ## Known Gotchas (Already Solved — Don't Regress)

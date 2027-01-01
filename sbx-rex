@@ -16,14 +16,18 @@ Usage:
   ./sbx-rex open <name> [cmd...]
   ./sbx-rex keepalive <name>
   ./sbx-rex down <name>
+  ./sbx-rex setup-github
+  ./sbx-rex sync-git <name>
   ./sbx-rex setup-unsloth
   ./sbx-rex sync-unsloth <name>
 
 Commands:
-  up             Create sandbox, sync sbx proxy/secret env + Unsloth models, register ssh://<name>.sbx in Rex, and keep VM + Mac awake
+  up             Create sandbox, sync sbx proxy/secret env + Git/GitHub + Unsloth models, register ssh://<name>.sbx in Rex, and keep VM + Mac awake
   open           Open a Rex session on this Mac attached to the sandbox (visible from iOS/remote via Tailscale)
   keepalive      Keep an existing sandbox (and Mac on AC power) awake for unattended agent runs
   down           Stop keepalive, remove sandbox, and remove host from rex hosts
+  setup-github   Configure host-side GitHub token in sbx secret using host gh CLI
+  sync-git       Sync host git user.name/email, SSH->HTTPS GitHub rewrite, and gh credential helper into a sandbox
   setup-unsloth  Configure host-side Unsloth Studio API key in sbx secret + allow loopback secret injection
   sync-unsloth   Sync UNSLOTH_API_KEY placeholder and local Unsloth models into pi/omp configs inside an existing sandbox
 EOF
@@ -82,6 +86,52 @@ lines = [f"export {k}={shlex.quote(env_map[k])}" for k in sorted(env_map)]
 with open("/etc/sandbox-persistent.sh", "w") as f:
     f.write("\n".join(lines) + "\n")
 PY
+}
+
+setup_github() {
+  local gh_bin
+  gh_bin="$(command -v gh || true)"
+  if [[ -z "$gh_bin" ]]; then
+    echo "Error: GitHub CLI (gh) not found in PATH." >&2
+    exit 1
+  fi
+  if ! "$gh_bin" auth status >/dev/null 2>&1; then
+    echo "Error: gh is not authenticated on this host. Run 'gh auth login' first." >&2
+    exit 1
+  fi
+  sbx secret set github --command "$gh_bin auth token"
+}
+
+sync_git() {
+  local name="$1"
+  local git_name git_email
+  git_name="$(git config --global --get user.name 2>/dev/null || true)"
+  git_email="$(git config --global --get user.email 2>/dev/null || true)"
+
+  sbx exec --no-progress "$name" bash -s -- "$git_name" "$git_email" <<'SH'
+set -euo pipefail
+source /etc/sandbox-persistent.sh 2>/dev/null || true
+
+git_name="${1:-}"
+git_email="${2:-}"
+
+if [[ -n "$git_name" ]]; then
+  git config --global user.name "$git_name"
+fi
+if [[ -n "$git_email" ]]; then
+  git config --global user.email "$git_email"
+fi
+
+# Rewrite GitHub SSH remotes to HTTPS so sbx's host proxy injects credentials
+# without exposing host SSH keys inside the sandbox.
+git config --global --unset-all url.https://github.com/.insteadOf 2>/dev/null || true
+git config --global --add url.https://github.com/.insteadOf git@github.com:
+git config --global --add url.https://github.com/.insteadOf ssh://git@github.com/
+
+if command -v gh >/dev/null 2>&1 && [[ -n "${GH_TOKEN:-}" ]]; then
+  gh auth setup-git --hostname github.com >/dev/null 2>&1 || true
+fi
+SH
 }
 
 setup_unsloth() {
@@ -362,6 +412,7 @@ case "$cmd" in
 
     sbx create "${create_args[@]}"
     sync_env "$name"
+    sync_git "$name" || true
     sync_unsloth "$name" || true
 
     if [[ "$keepalive" == "1" ]]; then
@@ -405,6 +456,18 @@ case "$cmd" in
     stop_keepalive "$name"
     sbx rm --force "$name" || true
     rex hosts remove "$name" || true
+    ;;
+
+  setup-github)
+    setup_github
+    ;;
+
+  sync-git)
+    name="${1:-}"
+    [[ -n "$name" ]] || usage
+    sync_env "$name"
+    sync_git "$name"
+    echo "Synced Git identity, SSH->HTTPS rewrite, and GitHub CLI auth for $name"
     ;;
 
   setup-unsloth)

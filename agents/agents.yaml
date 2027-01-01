@@ -18,6 +18,9 @@ capabilities:
           - dhi.io
           - registry.npmjs.org
           - api.deepseek.com
+          - github.com
+          - api.github.com
+          - objects.githubusercontent.com
 
   - type: com.docker.sandbox/agent-context@1
     optional: true
