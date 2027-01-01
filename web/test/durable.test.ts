@@ -348,6 +348,18 @@ function createMockModels() {
           contextWindow: 131_072,
           maxTokens: 32_768,
         },
+        {
+          id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit",
+          name: "gemma-4-E4B-it-UD-MLX-4bit",
+          api: "openai-completions",
+          provider: "unsloth",
+          baseUrl: "http://mock.unsloth.local/v1",
+          reasoning: true,
+          input: ["text", "image"],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 131_072,
+          maxTokens: 32_768,
+        },
       ],
       api,
     })
@@ -913,6 +925,106 @@ describe("DurableRuntime end-to-end tests", () => {
     } finally {
       await runtime.close();
       hostDb.close();
+    }
+  });
+
+  test("6b. Gemma 4 afterResponse hook splits leaked <channel|> into thinking across tool rounds", async () => {
+    const workDir = mkdtempSync(join(tmpdir(), "sbx-durable-gemma4-"));
+    const hostDb = new HostDB(":memory:");
+    const media = new MediaStore(null);
+    const mock = createMockModels();
+
+    const runtime = await DurableRuntime.open({
+      hostDb,
+      media,
+      storage: new MemoryStorage(),
+      models: mock.models,
+      images: null,
+      envFactory: (_sandboxName, cwd) => new NodeExecutionEnv({ cwd }),
+      ensureUnslothLoadedFn: async () => ({ alreadyLoaded: true, models: [] }),
+    });
+
+    try {
+      const sessionId = await runtime.ensureDefaultSession("gemma4-box", {
+        model: "unsloth/unsloth/gemma-4-E4B-it-UD-MLX-4bit",
+        cwd: workDir,
+      });
+
+      mock.push(
+        () => ({
+          content: [
+            { type: "text", text: "Plan:\n1. Write file.\nI will start with step 1.<channel|>" },
+            {
+              type: "toolCall",
+              id: "call_g4_1",
+              name: "write",
+              arguments: { path: "transcription.md", content: "# Hello\n" },
+            },
+          ],
+        }),
+        async (ctx, opts, model) => {
+          // Verify Turn 1 assistant entry was normalized to thinking + toolCall (no text block)
+          const prevAssistant = ctx.messages.find((m) => m.role === "assistant");
+          assert.ok(prevAssistant && prevAssistant.role === "assistant");
+          assert.equal(
+            prevAssistant.content.some((b) => b.type === "text"),
+            false
+          );
+          const thinkingBlock = prevAssistant.content.find((b) => b.type === "thinking");
+          assert.ok(thinkingBlock && thinkingBlock.type === "thinking");
+          assert.equal(thinkingBlock.thinking, "Plan:\n1. Write file.\nI will start with step 1.");
+          assert.equal(thinkingBlock.thinkingSignature, "reasoning_content");
+
+          // Also verify beforeProviderRequest sanitizes legacy assistant content + tool_calls
+          if (opts?.onPayload) {
+            const rawPayload = {
+              model: model.id,
+              messages: [
+                {
+                  role: "assistant",
+                  content: "I will now write the file.",
+                  tool_calls: [
+                    {
+                      id: "call_g4_1",
+                      type: "function",
+                      function: { name: "write", arguments: '{"path":"transcription.md"}' },
+                    },
+                  ],
+                },
+                { role: "tool", tool_call_id: "call_g4_1", content: "Successfully wrote" },
+              ],
+            };
+            const sanitized = (await opts.onPayload(rawPayload, model)) as typeof rawPayload;
+            assert.equal(sanitized.messages[0].content, null);
+            assert.equal(
+              (sanitized.messages[0] as Record<string, unknown>).reasoning_content,
+              "I will now write the file."
+            );
+          }
+
+          return { content: "Committed and pushed transcription.md." };
+        }
+      );
+
+      await runtime.submitMessage("gemma4-box", sessionId, {
+        prompt: "Write transcription.md and push",
+      });
+      const snap = await waitForSnapshot(
+        runtime,
+        "gemma4-box",
+        sessionId,
+        (s) => !s.busy && s.messages.length >= 3
+      );
+
+      // Turn 1 thinking was moved out of visible content into thinking
+      assert.equal(snap.messages[1].content, "");
+      assert.equal(snap.messages[1].thinking, "Plan:\n1. Write file.\nI will start with step 1.");
+      assert.equal(snap.messages[1].tool_calls[0].name, "write");
+      assert.equal(snap.messages[2].content, "Committed and pushed transcription.md.");
+    } finally {
+      await runtime.close();
+      hostDb.close();
+      rmSync(workDir, { recursive: true, force: true });
     }
   });
 

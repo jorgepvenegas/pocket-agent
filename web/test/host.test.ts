@@ -34,6 +34,12 @@ import {
   listConfiguredProviders,
 } from "../src/secrets.ts";
 import {
+  isGemma4ModelId,
+  normalizeGemma4AssistantMessage,
+  sanitizeGemma4ProviderPayload,
+  splitGemmaChannelLeak,
+} from "../src/extensions/unsloth-autoload.ts";
+import {
   buildPiModelsConfig,
   ensureUnslothModelLoaded,
   extractUnslothModelId,
@@ -402,6 +408,100 @@ describe("Host models & secrets", () => {
     assert.ok(localModel);
     assert.equal(localModel.contextWindow, 65_536);
     assert.deepEqual(localModel.input, ["text", "image"]);
+  });
+
+  test("Gemma 4 Unsloth helpers split leaked <channel|> thought tags and sanitize tool-call history", () => {
+    assert.equal(isGemma4ModelId("unsloth/gemma-4-E4B-it-UD-MLX-4bit"), true);
+    assert.equal(isGemma4ModelId("google/gemma_4_31b_it"), true);
+    assert.equal(isGemma4ModelId("unsloth/Qwen4-35B-A3B-MLX-4bit"), false);
+
+    // Splits bare leaked <channel|> into thinking + remaining text
+    assert.deepEqual(
+      splitGemmaChannelLeak("Plan:\n1. Write file.\nI will start with step 1.<channel|>"),
+      { thinking: "Plan:\n1. Write file.\nI will start with step 1.", text: "" }
+    );
+    assert.deepEqual(
+      splitGemmaChannelLeak("<|channel>thought\nReasoning here<channel|>Final answer."),
+      { thinking: "Reasoning here", text: "Final answer." }
+    );
+    // Does not split inline-code quoted `<channel|>`
+    assert.equal(
+      splitGemmaChannelLeak("The worker leaked `<channel|>` in its output."),
+      null
+    );
+
+    // Normalizes Gemma 4 AssistantMessage in place before persistence
+    const msg = {
+      role: "assistant" as const,
+      provider: "unsloth",
+      model: "unsloth/gemma-4-E4B-it-UD-MLX-4bit",
+      api: "openai-completions" as const,
+      content: [
+        { type: "text" as const, text: "Step 1 plan.<channel|>" },
+        {
+          type: "toolCall" as const,
+          id: "call_1",
+          name: "write",
+          arguments: { path: "transcription.md", content: "hello" },
+        },
+      ],
+      usage: {
+        input: 10,
+        output: 20,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 30,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "toolUse" as const,
+      timestamp: Date.now(),
+    };
+    assert.equal(normalizeGemma4AssistantMessage(msg), true);
+    assert.deepEqual(msg.content, [
+      { type: "thinking", thinking: "Step 1 plan.", thinkingSignature: "reasoning_content" },
+      {
+        type: "toolCall",
+        id: "call_1",
+        name: "write",
+        arguments: { path: "transcription.md", content: "hello" },
+      },
+    ]);
+
+    // Sanitizes outgoing OpenAI payload so Gemma 4 never receives assistant content + tool_calls
+    const payload = {
+      model: "unsloth/gemma-4-E4B-it-UD-MLX-4bit",
+      messages: [
+        { role: "system", content: "You are a coding agent." },
+        { role: "user", content: "Write and commit." },
+        {
+          role: "assistant",
+          content: "I will now write the file.<channel|>",
+          tool_calls: [
+            {
+              id: "call_1",
+              type: "function",
+              function: { name: "write", arguments: '{"path":"a.md","content":"hi"}' },
+            },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_1", content: "Successfully wrote to a.md" },
+      ],
+    };
+    const sanitized = sanitizeGemma4ProviderPayload(payload, payload.model);
+    assert.notEqual(sanitized, payload);
+    assert.equal(sanitized.messages[2].content, null);
+    assert.equal(
+      (sanitized.messages[2] as Record<string, unknown>).reasoning_content,
+      "I will now write the file."
+    );
+    assert.equal(sanitized.messages[2].tool_calls?.length, 1);
+
+    // Non-Gemma-4 models are returned untouched
+    const qwenSanitized = sanitizeGemma4ProviderPayload(
+      payload,
+      "unsloth/Qwen4-35B-A3B-MLX-4bit"
+    );
+    assert.equal(qwenSanitized, payload);
   });
 
   test("getHostSecret resolves process.env first, then keys.json fallback", async () => {
