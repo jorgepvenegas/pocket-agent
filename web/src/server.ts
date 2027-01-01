@@ -20,7 +20,7 @@ import { DurableRuntime, type DurableRuntimeOptions, type SubmitImageInput } fro
 import type { SandboxEnvPool } from "./env-pool.ts";
 import { HostDB } from "./host-db.ts";
 import { defaultMediaDir, MediaStore } from "./media.ts";
-import { DEFAULT_MODEL, refreshUnslothProvider } from "./models.ts";
+import { createHostModels, DEFAULT_MODEL, refreshUnslothProvider } from "./models.ts";
 import {
   assertValidPort,
   listListeningSandboxPorts,
@@ -159,12 +159,32 @@ export async function createServer(serverOpts?: CreateServerOptions) {
     legacyStateDbPath: serverOpts?.legacyStateDbPath,
   });
   const media = new MediaStore(defaultMediaDir(serverOpts?.hostDbPath));
+  const createSandboxImpl = serverOpts?.createSandboxFn ?? createSandboxHost;
+  const destroySandboxImpl = serverOpts?.destroySandboxFn ?? destroySandboxHost;
+  const listLiveSandboxesImpl = serverOpts?.listLiveSandboxesFn ?? listLiveSandboxes;
+  const listUnslothModelsImpl = serverOpts?.listUnslothModelsFn ?? listUnslothModels;
+  const listConfiguredProvidersImpl =
+    serverOpts?.listConfiguredProvidersFn ?? listConfiguredProviders;
+  const previewProxy = serverOpts?.previewProxy ?? new SandboxPreviewProxy();
+  const listListeningPortsImpl = serverOpts?.listListeningPortsFn ?? listListeningSandboxPorts;
+
+  let initialModels = serverOpts?.models;
+  if (!initialModels) {
+    const initialUnsloth = await listUnslothModelsImpl().catch(() => ({
+      available: false,
+      models: [],
+    }));
+    initialModels = createHostModels({
+      unslothModels: initialUnsloth.available ? initialUnsloth.models : [],
+    });
+  }
+
   const runtime = await DurableRuntime.open({
     hostDb,
     media,
     durableDbPath: serverOpts?.durableDbPath,
     storage: serverOpts?.durableStorage,
-    models: serverOpts?.models,
+    models: initialModels,
     envPool: serverOpts?.envPool,
     envFactory: serverOpts?.envFactory,
     images: serverOpts?.images,
@@ -175,15 +195,6 @@ export async function createServer(serverOpts?: CreateServerOptions) {
     kitsDir: serverOpts?.kitsDir,
     settings: serverOpts?.settings,
   });
-
-  const createSandboxImpl = serverOpts?.createSandboxFn ?? createSandboxHost;
-  const destroySandboxImpl = serverOpts?.destroySandboxFn ?? destroySandboxHost;
-  const listLiveSandboxesImpl = serverOpts?.listLiveSandboxesFn ?? listLiveSandboxes;
-  const listUnslothModelsImpl = serverOpts?.listUnslothModelsFn ?? listUnslothModels;
-  const listConfiguredProvidersImpl =
-    serverOpts?.listConfiguredProvidersFn ?? listConfiguredProviders;
-  const previewProxy = serverOpts?.previewProxy ?? new SandboxPreviewProxy();
-  const listListeningPortsImpl = serverOpts?.listListeningPortsFn ?? listListeningSandboxPorts;
 
   const creatingSandboxes = new Map<
     string,
