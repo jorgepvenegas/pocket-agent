@@ -14,6 +14,7 @@ import {
   inspectSandbox,
   listCodeRepos,
   listLiveSandboxes,
+  parseCreationStep,
   readSandboxImage,
   runSandboxShell,
   uploadSandboxImage,
@@ -92,20 +93,34 @@ function imageResponse(bytes: Uint8Array, mimeType: string, cacheControl: string
   });
 }
 
-export function createServer(dbPath?: string) {
+export interface CreateServerOptions {
+  createSandboxFn?: typeof createSandboxHost;
+  listLiveSandboxesFn?: typeof listLiveSandboxes;
+}
+
+export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) {
   const db = new StateDB(dbPath);
   db.recoverStaleRuns();
   const media = new MediaStore(defaultMediaDir(dbPath));
   const runner = new TurnRunner(db, media);
+  const createSandboxImpl = serverOpts?.createSandboxFn ?? createSandboxHost;
+  const listLiveSandboxesImpl = serverOpts?.listLiveSandboxesFn ?? listLiveSandboxes;
   const creatingSandboxes = new Map<
     string,
-    { agent: AgentType; model: string | null; repoName: string | null; cloneMode: boolean; createdAt: number }
+    {
+      agent: AgentType;
+      model: string | null;
+      repoName: string | null;
+      cloneMode: boolean;
+      statusMessage: string;
+      createdAt: number;
+    }
   >();
 
   async function resolveWorkingDir(name: string): Promise<string> {
     const rec = db.getSandbox(name);
     if (rec?.working_dir) return rec.working_dir;
-    const live = await listLiveSandboxes();
+    const live = await listLiveSandboxesImpl();
     const match = live.find((s) => s.name === name);
     if (match?.effective_working_dir) {
       db.upsertSandbox({ name, working_dir: match.effective_working_dir });
@@ -115,7 +130,7 @@ export function createServer(dbPath?: string) {
   }
 
   async function buildSandboxList(): Promise<SandboxSummary[]> {
-    const liveList = await listLiveSandboxes();
+    const liveList = await listLiveSandboxesImpl();
     const dbRecords = db.listSandboxes();
     const dbMap = new Map(dbRecords.map((r) => [r.name, r]));
     const seen = new Set<string>();
@@ -133,7 +148,7 @@ export function createServer(dbPath?: string) {
         repoPath: null,
         cloneMode: creating.cloneMode,
         workingDir: "/home/agent/workspace",
-        lastPreview: "Starting sandbox microVM…",
+        lastPreview: creating.statusMessage,
         lastActivityAt: creating.createdAt,
         createdAt: creating.createdAt,
         managed: true,
@@ -232,36 +247,166 @@ export function createServer(dbPath?: string) {
           return errorJson(`Sandbox '${name}' is already being created`, 409);
         }
 
-        creatingSandboxes.set(name, {
+        const creatingEntry = {
           agent,
           model,
           repoName,
           cloneMode,
+          statusMessage: "Starting sandbox creation…",
           createdAt: Date.now(),
-        });
+        };
+        creatingSandboxes.set(name, creatingEntry);
 
-        try {
-          const out = await createSandboxHost({ name, repoPath, cloneMode });
-          const live = await listLiveSandboxes();
-          const match = live.find((s) => s.name === name);
-          const workingDir = match?.effective_working_dir || "/home/agent/workspace";
+        const wantsStream =
+          url.searchParams.get("stream") === "1" ||
+          (req.headers.get("accept") || "").includes("text/event-stream");
 
-          const record = db.upsertSandbox({
-            name,
-            repo_path: repoPath,
-            repo_name: repoName,
-            clone_mode: cloneMode,
-            agent,
-            model,
-            working_dir: workingDir,
-          });
-          if (out.stdout.trim()) {
-            runner.log(name, "system", out.stdout.trim());
+        const executeCreation = async (
+          onProgress?: (evt: {
+            step: string;
+            stepIndex: number;
+            totalSteps: number;
+            line: string;
+            stream: "stdout" | "stderr" | "system";
+          }) => void
+        ) => {
+          let currentStep = "Starting sandbox creation…";
+          let currentStepIndex = 0;
+          let totalSteps = 6;
+          try {
+            await createSandboxImpl({
+              name,
+              repoPath,
+              cloneMode,
+              onOutput: ({ stream, line }) => {
+                const parsed = parseCreationStep(line);
+                if (parsed) {
+                  currentStep = parsed.step;
+                  currentStepIndex = parsed.stepIndex;
+                  totalSteps = parsed.totalSteps;
+                  creatingEntry.statusMessage = `[${parsed.stepIndex}/${parsed.totalSteps}] ${parsed.step}`;
+                } else {
+                  creatingEntry.statusMessage = line.slice(0, 140);
+                }
+                runner.log(name, parsed ? "system" : stream, line);
+                onProgress?.({
+                  step: currentStep,
+                  stepIndex: currentStepIndex,
+                  totalSteps,
+                  line,
+                  stream: parsed ? "system" : stream,
+                });
+              },
+            });
+
+            const live = await listLiveSandboxesImpl();
+            const match = live.find((s) => s.name === name);
+            const workingDir = match?.effective_working_dir || "/home/agent/workspace";
+
+            const record = db.upsertSandbox({
+              name,
+              repo_path: repoPath,
+              repo_name: repoName,
+              clone_mode: cloneMode,
+              agent,
+              model,
+              working_dir: workingDir,
+            });
+            return record;
+          } finally {
+            creatingSandboxes.delete(name);
           }
-          return json({ sandbox: record }, 201);
-        } finally {
-          creatingSandboxes.delete(name);
+        };
+
+        if (wantsStream) {
+          const encoder = new TextEncoder();
+          let ping: ReturnType<typeof setInterval> | null = null;
+          let closed = false;
+
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const send = (event: string, data: unknown) => {
+                if (closed) return;
+                try {
+                  controller.enqueue(
+                    encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+                  );
+                } catch {
+                  closed = true;
+                }
+              };
+
+              const finish = () => {
+                if (ping) {
+                  clearInterval(ping);
+                  ping = null;
+                }
+                if (!closed) {
+                  closed = true;
+                  try {
+                    controller.close();
+                  } catch {
+                    // already closed
+                  }
+                }
+              };
+
+              send("started", {
+                name,
+                step: creatingEntry.statusMessage,
+                stepIndex: 0,
+                totalSteps: 6,
+              });
+
+              ping = setInterval(() => {
+                if (closed) {
+                  if (ping) clearInterval(ping);
+                  return;
+                }
+                try {
+                  controller.enqueue(encoder.encode(": ping\n\n"));
+                } catch {
+                  closed = true;
+                  if (ping) clearInterval(ping);
+                }
+              }, 10_000);
+
+              void executeCreation((evt) => {
+                send("progress", { name, ...evt });
+              })
+                .then((sandbox) => {
+                  send("done", { sandbox });
+                  finish();
+                })
+                .catch((err) => {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  runner.log(name, "stderr", `Creation failed: ${msg}`);
+                  send("error", { error: msg });
+                  finish();
+                });
+            },
+            cancel() {
+              // Keep host sandbox creation running if the client disconnects
+              closed = true;
+              if (ping) {
+                clearInterval(ping);
+                ping = null;
+              }
+            },
+          });
+
+          return new Response(stream, {
+            headers: {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache, no-transform",
+              Connection: "keep-alive",
+              "X-Accel-Buffering": "no",
+            },
+          });
         }
+
+        const record = await executeCreation();
+        return json({ sandbox: record }, 201);
       }
 
       // Per-sandbox routes: /api/sandboxes/:name[/subresource[/arg]]

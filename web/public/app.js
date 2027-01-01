@@ -17,6 +17,7 @@ const state = {
   newForm: {
     cloneMode: true,
     agent: "pi",
+    creating: false,
   },
   menuAgent: "pi",
 };
@@ -359,17 +360,70 @@ function renderSandboxList() {
 
   list.querySelectorAll("[data-open-sandbox]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      openSandbox(btn.getAttribute("data-open-sandbox"));
+      const name = btn.getAttribute("data-open-sandbox");
+      const item = state.sandboxes.find((s) => s.name === name);
+      if (item?.runStatus === "creating") {
+        if (state.newForm.creating) {
+          $("modal-new").classList.remove("hidden");
+        } else {
+          showToast(item.lastPreview || `Creating ${name}…`);
+        }
+        return;
+      }
+      openSandbox(name);
     });
   });
 }
 
 // --- New Sandbox Modal ---
 
+function formatElapsed(ms) {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function setNewFormDisabled(disabled) {
+  const form = $("form-new-sandbox");
+  form
+    .querySelectorAll("input, select, button.seg-btn, button.chip")
+    .forEach((el) => {
+      el.disabled = disabled;
+    });
+}
+
+function resetCreateProgress() {
+  $("new-progress").classList.add("hidden");
+  $("new-progress-step").textContent = "Starting sandbox creation…";
+  $("new-progress-meta").textContent = "0:00";
+  $("new-progress-log").innerHTML = "";
+  const fill = $("new-progress-fill");
+  fill.className = "create-progress-fill";
+  fill.style.width = "8%";
+  $("new-progress-spinner").classList.remove("stopped");
+}
+
+function appendCreateProgressLog(line, stream = "stdout") {
+  const logEl = $("new-progress-log");
+  const div = document.createElement("div");
+  div.className = `log-line log-${stream === "stderr" ? "stderr" : stream === "system" ? "system" : "stdout"}`;
+  div.textContent = line;
+  logEl.appendChild(div);
+  while (logEl.childElementCount > 160) {
+    logEl.removeChild(logEl.firstElementChild);
+  }
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
 async function openNewSandboxModal() {
-  $("new-error").classList.add("hidden");
-  $("new-name").value = "";
   $("modal-new").classList.remove("hidden");
+  if (state.newForm.creating) {
+    return;
+  }
+  $("new-error").classList.add("hidden");
+  resetCreateProgress();
+  $("new-name").value = "";
 
   void loadUnslothModels();
 
@@ -451,11 +505,29 @@ function syncNewModelPlaceholder() {
 
 async function submitNewSandbox(e) {
   e.preventDefault();
+  if (state.newForm.creating) return;
   const btn = $("btn-create-submit");
   const errEl = $("new-error");
+  const progressEl = $("new-progress");
+  const stepEl = $("new-progress-step");
+  const metaEl = $("new-progress-meta");
+  const fillEl = $("new-progress-fill");
+  const spinnerEl = $("new-progress-spinner");
+
   errEl.classList.add("hidden");
+  resetCreateProgress();
+  progressEl.classList.remove("hidden");
+  state.newForm.creating = true;
+  setNewFormDisabled(true);
   btn.disabled = true;
   btn.textContent = "Creating sandbox VM…";
+
+  const startedAt = Date.now();
+  const elapsedTimer = setInterval(() => {
+    metaEl.textContent = formatElapsed(Date.now() - startedAt);
+  }, 1000);
+
+  progressEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
 
   try {
     const payload = {
@@ -465,19 +537,118 @@ async function submitNewSandbox(e) {
       agent: state.newForm.agent,
       model: $("new-model").value.trim() || undefined,
     };
-    const { sandbox } = await api("/api/sandboxes", {
+
+    const res = await fetch("/api/sandboxes?stream=1", {
       method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
       body: JSON.stringify(payload),
     });
+
+    const contentType = res.headers.get("content-type") || "";
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `Request failed (${res.status})`);
+    }
+
+    let createdSandbox = null;
+
+    if (contentType.includes("text/event-stream") && res.body) {
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let streamError = null;
+
+      const handleBlock = (rawBlock) => {
+        const lines = rawBlock.split(/\r?\n/);
+        let eventName = "message";
+        const dataParts = [];
+        for (const line of lines) {
+          if (!line || line.startsWith(":")) continue;
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataParts.push(line.slice(5).trimStart());
+          }
+        }
+        if (!dataParts.length) return;
+        let data;
+        try {
+          data = JSON.parse(dataParts.join("\n"));
+        } catch {
+          return;
+        }
+
+        if (eventName === "started") {
+          if (data.name) btn.textContent = `Creating ${data.name}…`;
+          if (data.step) stepEl.textContent = data.step;
+        } else if (eventName === "progress") {
+          if (data.stepIndex > 0 && data.totalSteps > 0) {
+            stepEl.textContent = `[${data.stepIndex}/${data.totalSteps}] ${data.step}`;
+            const pct = Math.max(10, Math.min(95, Math.round((data.stepIndex / data.totalSteps) * 95)));
+            fillEl.style.width = `${pct}%`;
+          } else if (data.step) {
+            stepEl.textContent = data.step;
+          }
+          if (data.line) {
+            appendCreateProgressLog(data.line, data.stream);
+          }
+        } else if (eventName === "done") {
+          createdSandbox = data.sandbox || null;
+          fillEl.classList.add("done");
+          stepEl.textContent = "Sandbox ready!";
+        } else if (eventName === "error") {
+          streamError = data.error || "Failed to create sandbox";
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let sepIdx = buffer.indexOf("\n\n");
+        while (sepIdx !== -1) {
+          const block = buffer.slice(0, sepIdx);
+          buffer = buffer.slice(sepIdx + 2);
+          if (block.trim()) handleBlock(block);
+          sepIdx = buffer.indexOf("\n\n");
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) handleBlock(buffer);
+
+      if (streamError) {
+        throw new Error(streamError);
+      }
+      if (!createdSandbox) {
+        throw new Error("Connection closed before sandbox finished creating");
+      }
+    } else {
+      const data = await res.json();
+      createdSandbox = data.sandbox;
+    }
+
     closeModal("modal-new");
-    showToast(`Created ${sandbox.name}`);
-    await openSandbox(sandbox.name);
+    resetCreateProgress();
+    showToast(`Created ${createdSandbox.name}`);
+    await openSandbox(createdSandbox.name);
   } catch (err) {
+    fillEl.classList.add("error");
+    spinnerEl.classList.add("stopped");
+    stepEl.textContent = "Creation failed";
     errEl.textContent = err.message;
     errEl.classList.remove("hidden");
   } finally {
+    clearInterval(elapsedTimer);
+    state.newForm.creating = false;
+    setNewFormDisabled(false);
     btn.disabled = false;
     btn.textContent = "Create Sandbox";
+    if (state.view === "home") {
+      void loadSandboxes();
+    }
   }
 }
 
@@ -1162,6 +1333,9 @@ async function deleteCurrentSandbox() {
 
 function closeModal(id) {
   $(id)?.classList.add("hidden");
+  if (id === "modal-new" && state.newForm.creating && state.view === "home") {
+    void loadSandboxes();
+  }
 }
 
 // --- Event Wiring ---

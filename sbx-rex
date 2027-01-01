@@ -413,6 +413,7 @@ case "$cmd" in
       esac
     done
 
+    echo "[1/6] Configuring SSH proxy..."
     sbx setup ssh >/dev/null 2>&1 || true
 
     create_args=(--name "$name")
@@ -420,11 +421,19 @@ case "$cmd" in
     create_args+=("$KIT_DIR")
     [[ -n "$workspace" ]] && create_args+=("$workspace")
 
+    echo "[2/6] Creating and starting microVM..."
     sbx create "${create_args[@]}"
+
+    echo "[3/6] Syncing proxy and secret environment..."
     sync_env "$name"
+
+    echo "[4/6] Syncing Git identity and GitHub auth..."
     sync_git "$name" || true
+
+    echo "[5/6] Syncing Unsloth Studio models..."
     sync_unsloth "$name" || true
 
+    echo "[6/6] Starting keepalive and registering Rex session..."
     if [[ "$keepalive" == "1" ]]; then
       start_keepalive "$name"
     fi

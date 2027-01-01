@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/app.css?v=3" />
+  <link rel="stylesheet" href="/app.css?v=4" />
 </head>
 <body>
   <div id="app" class="app">
@@ -131,6 +131,20 @@
             <div id="new-unsloth-chips" class="chip-row unsloth-chip-row hidden"></div>
           </label>
 
+          <div id="new-progress" class="create-progress hidden" aria-live="polite">
+            <div class="create-progress-header">
+              <div class="create-progress-status min-w-0">
+                <span id="new-progress-spinner" class="spinner" aria-hidden="true"></span>
+                <span id="new-progress-step" class="truncate">Starting sandbox creation…</span>
+              </div>
+              <span id="new-progress-meta" class="create-progress-meta">0:00</span>
+            </div>
+            <div class="create-progress-bar">
+              <div id="new-progress-fill" class="create-progress-fill"></div>
+            </div>
+            <div id="new-progress-log" class="create-progress-log"></div>
+          </div>
+
           <div id="new-error" class="form-error hidden"></div>
 
           <button id="btn-create-submit" type="submit" class="btn btn-primary btn-block">Create Sandbox</button>
@@ -241,6 +255,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="/app.js?v=3"></script>
+  <script type="module" src="/app.js?v=4"></script>
 </body>
 </html>

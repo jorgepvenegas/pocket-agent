@@ -13,6 +13,8 @@ import {
   assertValidSandboxName,
   generateSandboxName,
   normalizeRequestedImagePath,
+  parseCreationStep,
+  stripAnsi,
 } from "../src/sbx.ts";
 import { createServer } from "../src/server.ts";
 import {
@@ -247,12 +249,85 @@ describe("StateDB & helpers", () => {
     }
   });
 
-  test("validation and quoting helpers", () => {
+  test("validation, quoting, and creation output parsing helpers", () => {
     expect(assertValidSandboxName("my-box_01")).toBe("my-box_01");
     expect(() => assertValidSandboxName("../bad")).toThrow();
     expect(() => assertValidSandboxName("bad;rm -rf /")).toThrow();
     expect(generateSandboxName("My Repo!")).toMatch(/^my-repo-[0-9a-f]{4}$/);
     expect(shellQuote("it's ok")).toBe("'it'\\''s ok'");
+    expect(stripAnsi("\x1b[32mhello\x1b[0m world")).toBe("hello world");
+    expect(parseCreationStep("[2/6] Creating and starting microVM...")).toEqual({
+      stepIndex: 2,
+      totalSteps: 6,
+      step: "Creating and starting microVM...",
+    });
+    expect(parseCreationStep("regular output line")).toBeNull();
+  });
+
+  test("POST /api/sandboxes streams SSE creation progress and handles errors", async () => {
+    const { db, handleRequest } = createServer(":memory:", {
+      listLiveSandboxesFn: async () => [
+        {
+          name: "stream-box",
+          status: "running",
+          effective_working_dir: "/home/agent/workspace",
+        },
+      ],
+      createSandboxFn: async ({ name, onOutput }) => {
+        onOutput?.({ stream: "stdout", line: "[1/6] Configuring SSH proxy..." });
+        onOutput?.({ stream: "stdout", line: "[2/6] Creating and starting microVM..." });
+        onOutput?.({ stream: "stderr", line: "Pulling image layer..." });
+        if (name === "fail-box") {
+          throw new Error("Docker daemon unreachable");
+        }
+        onOutput?.({ stream: "stdout", line: "Ready: rex -S stream-box ls" });
+        return { stdout: "", stderr: "" };
+      },
+    });
+
+    try {
+      const sseRes = await handleRequest(
+        new Request("http://localhost/api/sandboxes?stream=1", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
+          body: JSON.stringify({ name: "stream-box", agent: "pi" }),
+        })
+      );
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get("content-type")).toContain("text/event-stream");
+      const raw = await sseRes.text();
+      expect(raw).toContain("event: started");
+      expect(raw).toContain('"stepIndex":1');
+      expect(raw).toContain('"stepIndex":2');
+      expect(raw).toContain("Pulling image layer...");
+      expect(raw).toContain("event: done");
+      expect(raw).toContain('"name":"stream-box"');
+
+      // Creation logs are persisted for the Logs drawer
+      const logs = db.listLogs("stream-box", 20);
+      expect(logs.some((l) => l.line.includes("Pulling image layer..."))).toBe(true);
+
+      // Error case emits event: error over SSE
+      const failRes = await handleRequest(
+        new Request("http://localhost/api/sandboxes?stream=1", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+          },
+          body: JSON.stringify({ name: "fail-box", agent: "pi" }),
+        })
+      );
+      expect(failRes.status).toBe(200);
+      const failRaw = await failRes.text();
+      expect(failRaw).toContain("event: error");
+      expect(failRaw).toContain("Docker daemon unreachable");
+    } finally {
+      db.close();
+    }
   });
 
   test("HTTP server health, static assets, and validation", async () => {

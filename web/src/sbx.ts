@@ -133,10 +133,34 @@ export async function inspectSandbox(name: string): Promise<InspectDetails> {
   return details;
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping ANSI escape sequences from CLI output
+const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~]|[@-Z\\-_])/g;
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
+export function parseCreationStep(line: string): {
+  stepIndex: number;
+  totalSteps: number;
+  step: string;
+} | null {
+  const m = line.trim().match(/^\[(\d+)\/(\d+)\]\s*(.+)$/);
+  if (!m) return null;
+  const stepIndex = Number(m[1]);
+  const totalSteps = Number(m[2]);
+  const step = m[3].trim();
+  if (!Number.isFinite(stepIndex) || !Number.isFinite(totalSteps) || totalSteps <= 0 || !step) {
+    return null;
+  }
+  return { stepIndex, totalSteps, step };
+}
+
 export async function createSandboxHost(opts: {
   name: string;
   repoPath?: string | null;
   cloneMode: boolean;
+  onOutput?: (evt: { stream: "stdout" | "stderr"; line: string }) => void;
 }): Promise<{ stdout: string; stderr: string }> {
   const valid = assertValidSandboxName(opts.name);
   const args = [SBX_REX_BIN, "up", valid];
@@ -150,12 +174,86 @@ export async function createSandboxHost(opts: {
       args.push("--clone");
     }
   }
-  const res = await execCmd(args, { cwd: REPO_ROOT, timeoutMs: 180_000 });
-  if (res.exitCode !== 0) {
-    const err = (res.stderr || res.stdout || "sbx-rex up failed").trim();
-    throw new Error(err);
+
+  const proc = Bun.spawn(args, {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      BUILDKIT_PROGRESS: "plain",
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+
+  const timer = setTimeout(() => {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }, 300_000);
+
+  const stdoutLines: string[] = [];
+  const stderrLines: string[] = [];
+
+  const readLines = async (
+    stream: ReadableStream<Uint8Array> | null,
+    streamName: "stdout" | "stderr",
+    sink: string[]
+  ) => {
+    if (!stream) return;
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    let lastEmitted = "";
+
+    const emitRaw = (raw: string) => {
+      const cleaned = stripAnsi(raw).trim();
+      if (!cleaned || cleaned === lastEmitted) return;
+      lastEmitted = cleaned;
+      sink.push(cleaned);
+      opts.onOutput?.({ stream: streamName, line: cleaned });
+    };
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        const parts = buf.split(/\r\n|\n|\r/);
+        buf = parts.pop() ?? "";
+        for (const part of parts) {
+          emitRaw(part);
+        }
+      }
+      buf += decoder.decode();
+      if (buf) {
+        for (const part of buf.split(/\r\n|\n|\r/)) {
+          emitRaw(part);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  };
+
+  try {
+    const [, , exitCode] = await Promise.all([
+      readLines(proc.stdout as ReadableStream<Uint8Array>, "stdout", stdoutLines),
+      readLines(proc.stderr as ReadableStream<Uint8Array>, "stderr", stderrLines),
+      proc.exited,
+    ]);
+    const stdout = stdoutLines.join("\n");
+    const stderr = stderrLines.join("\n");
+    if (exitCode !== 0) {
+      const err = (stderrLines.slice(-6).join("\n") || stdoutLines.slice(-6).join("\n") || "sbx-rex up failed").trim();
+      throw new Error(err);
+    }
+    return { stdout, stderr };
+  } finally {
+    clearTimeout(timer);
   }
-  return { stdout: res.stdout, stderr: res.stderr };
 }
 
 export async function destroySandboxHost(name: string): Promise<{ stdout: string; stderr: string }> {
