@@ -33,6 +33,24 @@ capabilities:
         Docker compose/buildx, curl, gh, jq, make, gcc, Python 3, Node/npm)
         with `agy`, `omp`, and `pi` installed in `/usr/local/bin`.
 
+        ## GitHub CLI (`gh`) & Creating Repositories
+
+        - GitHub authentication is **already configured** in this sandbox via
+          `GH_TOKEN` and the host egress proxy (with `repo` scope).
+        - You **can** create GitHub repositories, push branches, and open PRs
+          directly using the `bash` tool — do **not** claim you lack GitHub
+          credentials or tell the user to create/push the repo themselves without
+          first running `gh` via `bash`.
+        - To verify auth or create and push a new repository from the current
+          local git repo:
+
+          ```bash
+          gh auth status
+          git branch -M main
+          gh repo create <repo-name> --public --source=. --remote=origin --push
+          # (use --private for private repositories)
+          ```
+
         ## Images & Screenshots (`sbx-web`)
 
         The user may be interacting with you through the `sbx-web` chat UI, which
