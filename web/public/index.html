@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/app.css?v=9" />
+  <link rel="stylesheet" href="/app.css?v=10" />
 </head>
 <body>
   <div id="app" class="app">
@@ -45,6 +45,7 @@
           </div>
         </div>
         <div class="topbar-actions">
+          <button id="btn-open-ports" class="btn btn-ghost btn-sm" title="Web previews and ports">Web</button>
           <button id="btn-open-diff" class="btn btn-ghost btn-sm">Diff</button>
           <button id="btn-open-logs" class="btn btn-ghost btn-sm">Logs</button>
           <button id="btn-open-menu" class="icon-btn" title="Sandbox settings" aria-label="Menu">⋯</button>
@@ -203,6 +204,37 @@
       </div>
     </div>
 
+    <!-- WEB PREVIEWS / PORTS DRAWER -->
+    <div id="drawer-ports" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-ports-title">
+      <div class="modal-backdrop" data-close="drawer-ports"></div>
+      <div class="sheet sheet-tall">
+        <div class="sheet-header">
+          <div class="min-w-0">
+            <h3 id="drawer-ports-title">Web Previews</h3>
+            <div id="ports-meta" class="topbar-subtitle truncate"></div>
+          </div>
+          <div class="topbar-actions">
+            <button id="btn-refresh-ports" class="icon-btn" title="Refresh ports" aria-label="Refresh ports">↻</button>
+            <button class="icon-btn" data-close="drawer-ports" aria-label="Close">✕</button>
+          </div>
+        </div>
+        <div id="ports-body" class="sheet-body scroll-body"></div>
+        <form id="form-publish-port" class="sheet-footer ports-footer">
+          <div class="ports-footer-chips">
+            <span class="chip-group-label">Quick port</span>
+            <button type="button" class="chip" data-port-preset="3000">3000</button>
+            <button type="button" class="chip" data-port-preset="5173">5173</button>
+            <button type="button" class="chip" data-port-preset="8000">8000</button>
+            <button type="button" class="chip" data-port-preset="8080">8080</button>
+          </div>
+          <div class="composer">
+            <input id="port-input" type="number" min="1" max="65535" inputmode="numeric" placeholder="Port number (e.g. 8080)" autocomplete="off" />
+            <button id="btn-publish-port" type="submit" class="btn btn-primary btn-sm">Publish</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
     <!-- DIFF DRAWER -->
     <div id="drawer-diff" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-diff-title">
       <div class="modal-backdrop" data-close="drawer-diff"></div>
@@ -333,6 +365,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="/app.js?v=9"></script>
+  <script type="module" src="/app.js?v=10"></script>
 </body>
 </html>

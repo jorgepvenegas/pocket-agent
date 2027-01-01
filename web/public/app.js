@@ -229,6 +229,24 @@ function renderImageFigure({ url, alt, caption, compact = false }) {
   }</figure>`;
 }
 
+const LOCALHOST_PREVIEW_URL_RE =
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})(\/[^\s<>()'"`]*)?$/i;
+
+function resolvePreviewLink(rawUrl, sandboxName) {
+  if (!sandboxName) return null;
+  const trimmed = String(rawUrl || "").trim();
+  const match = trimmed.match(LOCALHOST_PREVIEW_URL_RE);
+  if (!match) return null;
+  const port = Number(match[1]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const pathPart = match[2] || "/";
+  return {
+    port,
+    href: `/preview/${encodeURIComponent(sandboxName)}/${port}${pathPart}`,
+    originalUrl: trimmed,
+  };
+}
+
 // Lightweight safe Markdown renderer (fenced code, inline code, images, links, bold/italic, lists, headings)
 function renderMarkdown(raw, opts = {}) {
   if (!raw) return "";
@@ -263,6 +281,39 @@ function renderMarkdown(raw, opts = {}) {
     return `\n\u0000IMAGEBLOCK_${idx}\u0000\n`;
   });
 
+  // Extract markdown links [label](https?://...) and bare localhost URLs before escaping
+  const linkBlocks = [];
+  const pushLink = (label, rawHref, { isBare = false } = {}) => {
+    const preview = resolvePreviewLink(rawHref, sandboxName);
+    const idx = linkBlocks.length;
+    linkBlocks.push({
+      label,
+      href: preview ? preview.href : rawHref,
+      previewPort: preview ? preview.port : null,
+      isBare,
+    });
+    return `\u0000LINK_${idx}\u0000`;
+  };
+
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, rawHref) =>
+    pushLink(label, rawHref, { isBare: false })
+  );
+
+  // Rewrite bare localhost/127.0.0.1/0.0.0.0 preview URLs (e.g. **http://localhost:8080/**)
+  text = text.replace(
+    /\bhttps?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{1,5}(?:\/[^\s<>()'"`*]*)?/gi,
+    (matched) => {
+      let clean = matched;
+      let trailing = "";
+      while (/[.,;:!?]$/.test(clean)) {
+        trailing = clean.slice(-1) + trailing;
+        clean = clean.slice(0, -1);
+      }
+      if (!resolvePreviewLink(clean, sandboxName)) return matched;
+      return `${pushLink(clean, clean, { isBare: true })}${trailing}`;
+    }
+  );
+
   text = escapeHtml(text);
 
   // Headings
@@ -273,12 +324,6 @@ function renderMarkdown(raw, opts = {}) {
   // Bold & italic
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
-
-  // Links (only http/https)
-  text = text.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-  );
 
   // Paragraphs & simple bullet lists
   const lines = text.split("\n");
@@ -327,8 +372,29 @@ function renderMarkdown(raw, opts = {}) {
   closeList();
 
   let html = out.join("");
+  html = html.replace(/\u0000LINK_(\d+)\u0000/g, (_, idxStr) => {
+    const lnk = linkBlocks[Number(idxStr)];
+    if (lnk.previewPort != null) {
+      const pillText = lnk.isBare ? "↗ Preview" : `↗ :${lnk.previewPort}`;
+      return `<a class="preview-link" href="${escapeHtml(
+        lnk.href
+      )}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+        lnk.label
+      )} <span class="preview-link-pill">${escapeHtml(pillText)}</span></a>`;
+    }
+    return `<a href="${escapeHtml(lnk.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(
+      lnk.label
+    )}</a>`;
+  });
   html = html.replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, idxStr) => {
-    return `<code>${escapeHtml(inlineCodes[Number(idxStr)])}</code>`;
+    const rawCode = inlineCodes[Number(idxStr)];
+    const preview = resolvePreviewLink(rawCode, sandboxName);
+    if (preview) {
+      return `<code>${escapeHtml(rawCode)}</code> <a class="preview-link-inline" href="${escapeHtml(
+        preview.href
+      )}" target="_blank" rel="noopener noreferrer">↗ Preview</a>`;
+    }
+    return `<code>${escapeHtml(rawCode)}</code>`;
   });
   html = html.replace(/\u0000IMAGEBLOCK_(\d+)\u0000/g, (_, idxStr) => {
     return renderImageFigure(imageBlocks[Number(idxStr)]);
@@ -2272,6 +2338,240 @@ function autoGrowTextarea(el) {
   el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
 }
 
+// --- Web Previews / Ports Drawer ---
+
+async function openPortsDrawer() {
+  if (!state.currentName) return;
+  $("drawer-ports").classList.remove("hidden");
+  await loadPorts();
+}
+
+async function loadPorts() {
+  const name = state.currentName;
+  if (!name) return;
+  const body = $("ports-body");
+  body.innerHTML = `<div class="empty-state"><p>Checking sandbox ports…</p></div>`;
+  try {
+    const data = await api(`/api/sandboxes/${encodeURIComponent(name)}/ports`);
+    renderPortsDrawer(data);
+  } catch (err) {
+    body.innerHTML = `<div class="form-error">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function renderPortsDrawer(data) {
+  const body = $("ports-body");
+  const vmRunning = data.vmStatus === "running";
+  const keepaliveActive = Boolean(data.keepaliveActive);
+  const listening = Array.isArray(data.listening) ? data.listening : [];
+  const published = Array.isArray(data.published) ? data.published : [];
+  const publishedMap = new Map(published.map((p) => [p.sandboxPort, p]));
+
+  $("ports-meta").textContent = [
+    vmRunning ? "VM running" : `VM ${data.vmStatus || "stopped"}`,
+    keepaliveActive ? "keepalive on" : "auto-stops after 30s idle",
+  ].join(" · ");
+
+  const sections = [];
+
+  sections.push(`
+    <div class="ports-status-card">
+      <div class="ports-status-info min-w-0">
+        <div class="ports-status-title">
+          <span class="status-dot ${vmRunning ? "running" : "stopped"}"></span>
+          <span>${vmRunning ? "Sandbox Running" : `Sandbox ${escapeHtml(data.vmStatus || "Stopped")}`}</span>
+        </div>
+        <p class="muted small">${
+          keepaliveActive
+            ? "Keepalive is active — web servers stay running while you browse."
+            : "Sandbox auto-stops 30s after idle. Enable keepalive or open a preview to keep web servers alive."
+        }</p>
+      </div>
+      <button type="button" id="btn-toggle-keepalive" class="btn ${
+        keepaliveActive ? "btn-ghost" : "btn-primary"
+      } btn-sm" data-enable="${keepaliveActive ? "0" : "1"}">${
+        keepaliveActive ? "Stop Keepalive" : vmRunning ? "Keep Alive" : "Wake VM"
+      }</button>
+    </div>`);
+
+  if (listening.length) {
+    sections.push(`
+      <div class="diff-section">
+        <h4>Listening Inside Sandbox</h4>
+        <div class="port-list">
+          ${listening
+            .map((item) => {
+              const pub = publishedMap.get(item.port);
+              const fullUrl = `${location.origin}${item.previewUrl}`;
+              const procLabel = item.process ? `${item.process}` : "tcp server";
+              return `
+                <div class="port-row">
+                  <div class="port-row-main min-w-0">
+                    <div class="port-row-title">
+                      <span class="port-badge">:${escapeHtml(String(item.port))}</span>
+                      <span class="truncate">${escapeHtml(procLabel)}</span>
+                      ${pub?.active ? `<span class="badge badge-live">live</span>` : ""}
+                    </div>
+                    <div class="port-row-sub truncate">${escapeHtml(item.bindAddress)} · ${escapeHtml(
+                      item.previewUrl
+                    )}</div>
+                  </div>
+                  <div class="port-row-actions">
+                    <button type="button" class="btn btn-ghost btn-xs" data-copy-preview="${escapeHtml(
+                      fullUrl
+                    )}">Copy</button>
+                    <a class="btn btn-primary btn-xs" href="${escapeHtml(
+                      item.previewUrl
+                    )}" target="_blank" rel="noopener noreferrer">Open ↗</a>
+                  </div>
+                </div>`;
+            })
+            .join("")}
+        </div>
+      </div>`);
+  } else {
+    sections.push(`
+      <div class="diff-section">
+        <h4>Listening Inside Sandbox</h4>
+        <div class="ports-empty-note">${
+          vmRunning
+            ? "No web servers are currently listening inside this sandbox. Ask the agent to start a server (bound to <code>0.0.0.0</code>), then tap refresh."
+            : "The sandbox VM is stopped, so any background web servers stopped with it. Wake the VM or ask the agent to serve the app again."
+        }</div>
+      </div>`);
+  }
+
+  if (published.length) {
+    sections.push(`
+      <div class="diff-section">
+        <h4>Published Ports</h4>
+        <div class="port-list">
+          ${published
+            .map((p) => {
+              const fullUrl = `${location.origin}${p.previewUrl}`;
+              const hostInfo =
+                p.active && p.hostPort
+                  ? `${p.hostIp || "127.0.0.1"}:${p.hostPort}`
+                  : "inactive (starts on open)";
+              return `
+                <div class="port-row">
+                  <div class="port-row-main min-w-0">
+                    <div class="port-row-title">
+                      <span class="port-badge">:${escapeHtml(String(p.sandboxPort))}</span>
+                      <span class="badge ${p.active ? "badge-live" : ""}">${
+                        p.active ? "published" : "inactive"
+                      }</span>
+                    </div>
+                    <div class="port-row-sub truncate">${escapeHtml(hostInfo)}</div>
+                  </div>
+                  <div class="port-row-actions">
+                    <button type="button" class="btn btn-ghost btn-xs" data-copy-preview="${escapeHtml(
+                      fullUrl
+                    )}">Copy</button>
+                    <a class="btn btn-primary btn-xs" href="${escapeHtml(
+                      p.previewUrl
+                    )}" target="_blank" rel="noopener noreferrer">Open ↗</a>
+                    <button type="button" class="btn btn-danger btn-xs" data-unpublish-port="${escapeHtml(
+                      String(p.sandboxPort)
+                    )}" aria-label="Unpublish port ${escapeHtml(String(p.sandboxPort))}">✕</button>
+                  </div>
+                </div>`;
+            })
+            .join("")}
+        </div>
+      </div>`);
+  }
+
+  body.innerHTML = sections.join("");
+
+  $("btn-toggle-keepalive")?.addEventListener("click", (ev) => {
+    const enable = ev.currentTarget.getAttribute("data-enable") === "1";
+    void toggleSandboxKeepalive(enable);
+  });
+
+  body.querySelectorAll("[data-copy-preview]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const url = btn.getAttribute("data-copy-preview") || "";
+      navigator.clipboard?.writeText(url).then(
+        () => showToast("Copied preview URL"),
+        () => showToast(url)
+      );
+    });
+  });
+
+  body.querySelectorAll("[data-unpublish-port]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const port = Number(btn.getAttribute("data-unpublish-port"));
+      if (Number.isInteger(port)) {
+        void unpublishSandboxPortUi(port);
+      }
+    });
+  });
+}
+
+async function toggleSandboxKeepalive(enable) {
+  const name = state.currentName;
+  if (!name) return;
+  const btn = $("btn-toggle-keepalive");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = enable ? "Starting…" : "Stopping…";
+  }
+  try {
+    await api(`/api/sandboxes/${encodeURIComponent(name)}/keepalive`, {
+      method: enable ? "POST" : "DELETE",
+    });
+    showToast(enable ? "Keepalive active" : "Keepalive stopped");
+    await loadPorts();
+  } catch (err) {
+    showToast(err.message, 3500);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function submitPublishPort(e) {
+  e.preventDefault();
+  const name = state.currentName;
+  if (!name) return;
+  const input = $("port-input");
+  const port = Number(input.value.trim());
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    showToast("Enter a valid port (1–65535)");
+    return;
+  }
+  const btn = $("btn-publish-port");
+  btn.disabled = true;
+  btn.textContent = "Publishing…";
+  try {
+    await api(`/api/sandboxes/${encodeURIComponent(name)}/ports`, {
+      method: "POST",
+      body: JSON.stringify({ port }),
+    });
+    input.value = "";
+    showToast(`Published port ${port}`);
+    await loadPorts();
+  } catch (err) {
+    showToast(err.message, 3800);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Publish";
+  }
+}
+
+async function unpublishSandboxPortUi(port) {
+  const name = state.currentName;
+  if (!name) return;
+  try {
+    await api(`/api/sandboxes/${encodeURIComponent(name)}/ports/${encodeURIComponent(String(port))}`, {
+      method: "DELETE",
+    });
+    showToast(`Unpublished port ${port}`);
+    await loadPorts();
+  } catch (err) {
+    showToast(err.message, 3500);
+  }
+}
+
 // --- Diff Drawer ---
 
 async function openDiffDrawer() {
@@ -2544,6 +2844,18 @@ function init() {
   $("form-session-edit").addEventListener("submit", saveSessionTitle);
   $("btn-archive-session").addEventListener("click", archiveCurrentSession);
   $("btn-context-toggle").addEventListener("click", toggleContextDetails);
+  $("btn-open-ports").addEventListener("click", openPortsDrawer);
+  $("btn-refresh-ports").addEventListener("click", loadPorts);
+  $("form-publish-port").addEventListener("submit", submitPublishPort);
+  document.querySelectorAll("[data-port-preset]").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const input = $("port-input");
+      if (input) {
+        input.value = chip.getAttribute("data-port-preset") || "";
+        input.focus();
+      }
+    });
+  });
   $("btn-open-diff").addEventListener("click", openDiffDrawer);
   $("btn-refresh-diff").addEventListener("click", loadDiff);
   $("btn-fetch-mac").addEventListener("click", fetchToMac);
@@ -2631,7 +2943,14 @@ function init() {
   );
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      for (const modalId of ["modal-lightbox", "modal-session", "modal-menu", "drawer-diff", "drawer-logs"]) {
+      for (const modalId of [
+        "modal-lightbox",
+        "modal-session",
+        "modal-menu",
+        "drawer-ports",
+        "drawer-diff",
+        "drawer-logs",
+      ]) {
         if (!$(modalId)?.classList.contains("hidden")) {
           closeModal(modalId);
           break;

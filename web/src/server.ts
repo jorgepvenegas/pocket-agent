@@ -1,5 +1,10 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+  createServer as createHttpServer,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from "node:http";
 import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -16,6 +21,11 @@ import type { SandboxEnvPool } from "./env-pool.ts";
 import { HostDB } from "./host-db.ts";
 import { defaultMediaDir, MediaStore } from "./media.ts";
 import { DEFAULT_MODEL, refreshUnslothProvider } from "./models.ts";
+import {
+  assertValidPort,
+  listListeningSandboxPorts,
+  SandboxPreviewProxy,
+} from "./ports.ts";
 import { assertValidProfile, listProfiles } from "./profiles.ts";
 import {
   assertValidSandboxName,
@@ -137,6 +147,8 @@ export interface CreateServerOptions {
   listLiveSandboxesFn?: typeof listLiveSandboxes;
   listUnslothModelsFn?: typeof listUnslothModels;
   listConfiguredProvidersFn?: typeof listConfiguredProviders;
+  previewProxy?: SandboxPreviewProxy;
+  listListeningPortsFn?: typeof listListeningSandboxPorts;
   repoRoot?: string;
   kitsDir?: string;
   settings?: HarnessSettings;
@@ -170,6 +182,8 @@ export async function createServer(serverOpts?: CreateServerOptions) {
   const listUnslothModelsImpl = serverOpts?.listUnslothModelsFn ?? listUnslothModels;
   const listConfiguredProvidersImpl =
     serverOpts?.listConfiguredProvidersFn ?? listConfiguredProviders;
+  const previewProxy = serverOpts?.previewProxy ?? new SandboxPreviewProxy();
+  const listListeningPortsImpl = serverOpts?.listListeningPortsFn ?? listListeningSandboxPorts;
 
   const creatingSandboxes = new Map<
     string,
@@ -580,11 +594,75 @@ export async function createServer(serverOpts?: CreateServerOptions) {
 
         // DELETE /api/sandboxes/:name
         if (!sub && method === "DELETE") {
+          previewProxy.invalidate(name);
           await runtime.closeSandbox(name);
           await destroySandboxImpl(name);
           hostDb.deleteSandbox(name);
           media.deleteSandbox(name);
           return json({ ok: true, name });
+        }
+
+        // --- Port publishing, preview discovery & keepalive routes ---
+
+        // GET /api/sandboxes/:name/ports
+        if (sub === "ports" && !subArg && method === "GET") {
+          const liveList = await listLiveSandboxesImpl();
+          const match = liveList.find((s) => s.name === name);
+          const vmStatus = match?.status || "unknown";
+          const workingDir = match?.effective_working_dir || (await resolveWorkingDir(name));
+
+          const published = await previewProxy.listPublished(name).catch(() => []);
+          let listening: Awaited<ReturnType<typeof listListeningSandboxPorts>> = [];
+          if (vmStatus === "running") {
+            const env = await runtime.getExecutionEnv(name, workingDir).catch(() => undefined);
+            listening = await listListeningPortsImpl(name, workingDir, env).catch(() => []);
+          }
+
+          return json({
+            sandbox: name,
+            vmStatus,
+            keepaliveActive: previewProxy.isKeepaliveActive(name),
+            listening,
+            published,
+          });
+        }
+
+        // POST /api/sandboxes/:name/ports
+        if (sub === "ports" && !subArg && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const port = assertValidPort(body.port as string | number | undefined);
+          const published = await previewProxy.publish(name, port);
+          runtime.log(name, "system", `Published port ${port} -> ${published.previewUrl}`);
+          return json(
+            {
+              ok: true,
+              port: published,
+              keepaliveActive: previewProxy.isKeepaliveActive(name),
+            },
+            201
+          );
+        }
+
+        // DELETE /api/sandboxes/:name/ports/:port
+        if (sub === "ports" && subArg && method === "DELETE") {
+          const port = assertValidPort(subArg);
+          await previewProxy.unpublish(name, port);
+          runtime.log(name, "system", `Unpublished port ${port}`);
+          return json({ ok: true, sandboxPort: port });
+        }
+
+        // POST /api/sandboxes/:name/keepalive
+        if (sub === "keepalive" && !subArg && method === "POST") {
+          const res = await previewProxy.ensureKeepalive(name);
+          runtime.log(name, "system", `Keepalive enabled (active=${res.active})`);
+          return json({ ok: true, keepaliveActive: res.active, pid: res.pid });
+        }
+
+        // DELETE /api/sandboxes/:name/keepalive
+        if (sub === "keepalive" && !subArg && method === "DELETE") {
+          previewProxy.stopKeepalive(name);
+          runtime.log(name, "system", "Keepalive stopped");
+          return json({ ok: true, keepaliveActive: false });
         }
 
         // --- Session management routes ---
@@ -1039,7 +1117,7 @@ export async function createServer(serverOpts?: CreateServerOptions) {
     hostDb.close();
   }
 
-  return { hostDb, media, runtime, handleRequest, close };
+  return { hostDb, media, runtime, previewProxy, handleRequest, close };
 }
 
 function toWebRequest(req: IncomingMessage): Request {
@@ -1114,14 +1192,20 @@ async function writeWebResponse(webResp: Response, res: ServerResponse): Promise
   }
 }
 
-async function startHttpServer(): Promise<void> {
-  const { handleRequest, close } = await createServer();
+export async function createNodeHttpServer(serverOpts?: CreateServerOptions): Promise<{
+  httpServer: HttpServer;
+  app: Awaited<ReturnType<typeof createServer>>;
+}> {
+  const app = await createServer(serverOpts);
 
   const httpServer = createHttpServer((req, res) => {
     void (async () => {
       try {
+        if (await app.previewProxy.handleHttp(req, res)) {
+          return;
+        }
         const webReq = toWebRequest(req);
-        const webResp = await handleRequest(webReq);
+        const webResp = await app.handleRequest(webReq);
         await writeWebResponse(webResp, res);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1135,9 +1219,28 @@ async function startHttpServer(): Promise<void> {
     })();
   });
 
+  httpServer.on("upgrade", (req, socket, head) => {
+    void app.previewProxy
+      .handleUpgrade(req, socket, head)
+      .then((handled) => {
+        if (!handled) {
+          socket.destroy();
+        }
+      })
+      .catch(() => {
+        if (!socket.destroyed) socket.destroy();
+      });
+  });
+
   // Disable requestTimeout so long-lived SSE streams stay open cleanly
   httpServer.requestTimeout = 0;
   httpServer.headersTimeout = 60_000;
+
+  return { httpServer, app };
+}
+
+async function startHttpServer(): Promise<void> {
+  const { httpServer, app } = await createNodeHttpServer();
 
   let shuttingDown = false;
   const shutdown = (signal: string) => {
@@ -1151,7 +1254,8 @@ async function startHttpServer(): Promise<void> {
     forceTimer.unref();
 
     httpServer.close(() => {
-      void close()
+      void app
+        .close()
         .then(() => {
           clearTimeout(forceTimer);
           process.exit(0);

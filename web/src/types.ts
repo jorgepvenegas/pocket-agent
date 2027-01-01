@@ -215,3 +215,28 @@ export interface ProvidersStatus {
   deepseek: boolean;
   unsloth: boolean;
 }
+
+export interface PublishedPortInfo {
+  sandboxPort: number;
+  hostIp: string | null;
+  hostPort: number | null;
+  protocol: string;
+  active: boolean;
+  previewUrl: string;
+}
+
+export interface ListeningPortInfo {
+  port: number;
+  bindAddress: string;
+  process: string | null;
+  pid: number | null;
+  previewUrl: string;
+}
+
+export interface SandboxPortsOverview {
+  sandbox: string;
+  vmStatus: string;
+  keepaliveActive: boolean;
+  listening: ListeningPortInfo[];
+  published: PublishedPortInfo[];
+}

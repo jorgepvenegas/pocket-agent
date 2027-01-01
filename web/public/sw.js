@@ -1,5 +1,5 @@
-const CACHE_NAME = "sbx-web-v9";
-const SHELL_ASSETS = ["/", "/app.css?v=8", "/app.js?v=8", "/manifest.webmanifest", "/icon.svg"];
+const CACHE_NAME = "sbx-web-v10";
+const SHELL_ASSETS = ["/", "/app.css?v=10", "/app.js?v=10", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -21,8 +21,12 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Never intercept API calls or SSE streams
-  if (url.pathname.startsWith("/api/") || event.request.method !== "GET") {
+  // Never intercept API calls, SSE streams, or live sandbox web previews
+  if (
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/preview/") ||
+    event.request.method !== "GET"
+  ) {
     return;
   }
   event.respondWith(

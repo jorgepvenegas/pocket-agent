@@ -202,6 +202,9 @@ export function createSbxContextExtension(
         }
         const cwd = input.agent.cwd || "/home/agent/workspace";
         lines.push(`Working Directory: ${cwd}`);
+        lines.push(
+          "Web Preview Tip: When starting a local web server for the user to inspect from their phone or browser, bind to `0.0.0.0` (e.g., `--bind 0.0.0.0` or `--host 0.0.0.0`) and share the URL as `http://localhost:<port>/` — the web UI automatically proxies `localhost:<port>` links to the user's device."
+        );
         if (base) {
           lines.push("", base);
         }
