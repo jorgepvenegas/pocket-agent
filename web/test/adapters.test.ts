@@ -401,14 +401,15 @@ describe("Unsloth integration", () => {
     );
   });
 
-  test("buildPiModelsConfig preserves existing providers and writes $UNSLOTH_API_KEY", () => {
+  test("buildPiModelsConfig preserves existing providers, writes $UNSLOTH_API_KEY, and sets input modalities", () => {
     const existing = JSON.stringify({
       providers: {
         lmstudio: { baseUrl: "http://localhost:1234/v1", api: "openai-completions", models: [] },
       },
     });
     const out = buildPiModelsConfig(existing, [
-      { id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit", displayName: "gemma-4-E4B-it-UD-MLX-4bit" },
+      { id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit", displayName: "gemma-4-E4B-it-UD-MLX-4bit", vision: true },
+      { id: "unsloth/text-only-model", displayName: "text-only-model", vision: false, reasoning: false, contextWindow: 65536 },
     ]);
     const parsed = JSON.parse(out);
     expect(parsed.providers.lmstudio.baseUrl).toBe("http://localhost:1234/v1");
@@ -417,10 +418,20 @@ describe("Unsloth integration", () => {
       api: "openai-completions",
       apiKey: "$UNSLOTH_API_KEY",
     });
-    expect(parsed.providers.unsloth.models[0].id).toBe("unsloth/gemma-4-E4B-it-UD-MLX-4bit");
+    expect(parsed.providers.unsloth.models[0]).toMatchObject({
+      id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit",
+      input: ["text", "image"],
+      reasoning: true,
+    });
+    expect(parsed.providers.unsloth.models[1]).toMatchObject({
+      id: "unsloth/text-only-model",
+      input: ["text"],
+      reasoning: false,
+      contextWindow: 65536,
+    });
   });
 
-  test("buildOmpModelsConfig preserves existing providers and replaces existing unsloth block", () => {
+  test("buildOmpModelsConfig preserves existing providers, replaces unsloth block, and sets input modalities", () => {
     const existing = [
       "providers:",
       "  lm-studio:",
@@ -433,7 +444,8 @@ describe("Unsloth integration", () => {
     ].join("\n");
 
     const out = buildOmpModelsConfig(existing, [
-      { id: "unsloth/Qwen4-35B-A3B-MLX-4bit", displayName: "Qwen4-35B-A3B-MLX-4bit" },
+      { id: "unsloth/Qwen4-35B-A3B-MLX-4bit", displayName: "Qwen4-35B-A3B-MLX-4bit", vision: true },
+      { id: "unsloth/text-only", displayName: "text-only", vision: false },
     ]);
     expect(out).toContain("lm-studio:");
     expect(out).not.toContain("http://old/v1");
@@ -441,6 +453,8 @@ describe("Unsloth integration", () => {
     expect(out).toContain("apiKey: UNSLOTH_API_KEY");
     expect(out).toContain("authHeader: true");
     expect(out).toContain('id: "unsloth/Qwen4-35B-A3B-MLX-4bit"');
+    expect(out).toContain("input: [text, image]");
+    expect(out).toContain("input: [text]");
   });
 
   test("listUnslothModels and ensureUnslothModelLoaded auto-load unloaded models", async () => {
@@ -461,7 +475,20 @@ describe("Unsloth integration", () => {
                 id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit",
                 display_name: "gemma-4-E4B-it-UD-MLX-4bit",
                 loaded,
+                ...(loaded
+                  ? {
+                      context_length: 65536,
+                      capabilities: { vision: true, reasoning: true },
+                    }
+                  : {}),
                 status: { value: loaded ? "loaded" : "unloaded" },
+              },
+              {
+                id: "unsloth/text-only-llm",
+                display_name: "text-only-llm",
+                loaded: true,
+                capabilities: { vision: false, reasoning: false },
+                status: { value: "loaded" },
               },
             ],
           }),
@@ -487,8 +514,9 @@ describe("Unsloth integration", () => {
       token: "sk-test",
     });
     expect(initial.available).toBe(true);
-    expect(initial.models).toHaveLength(1);
-    expect(initial.models[0].loaded).toBe(false);
+    expect(initial.models).toHaveLength(2);
+    expect(initial.models[0]).toMatchObject({ loaded: false, vision: true, reasoning: true, contextWindow: 131072 });
+    expect(initial.models[1]).toMatchObject({ loaded: true, vision: false, reasoning: false });
 
     const statuses: string[] = [];
     const first = await ensureUnslothModelLoaded("unsloth/gemma-4-E4B-it-UD-MLX-4bit", {
@@ -498,7 +526,7 @@ describe("Unsloth integration", () => {
       onStatus: (m) => statuses.push(m),
     });
     expect(first.alreadyLoaded).toBe(false);
-    expect(first.models[0].loaded).toBe(true);
+    expect(first.models[0]).toMatchObject({ loaded: true, vision: true, reasoning: true, contextWindow: 65536 });
     expect(statuses[0]).toContain("Loading gemma-4-E4B-it-UD-MLX-4bit");
     expect(calls.some((c) => c.url.endsWith("/api/inference/load"))).toBe(true);
 

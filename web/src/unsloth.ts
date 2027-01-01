@@ -22,12 +22,23 @@ const UNSLOTH_STUDIO_PY = join(
   "python"
 );
 
+export interface UnslothModelConfigInput {
+  id: string;
+  displayName?: string;
+  vision?: boolean;
+  reasoning?: boolean;
+  contextWindow?: number;
+}
+
 export interface UnslothModelInfo {
   id: string;
   spec: string;
   displayName: string;
   loaded: boolean;
   status: string;
+  vision: boolean;
+  reasoning: boolean;
+  contextWindow: number;
 }
 
 export interface UnslothModelsResult {
@@ -53,7 +64,7 @@ export function formatUnslothSpec(modelId: string): string {
 
 export function buildPiModelsConfig(
   existingJson: string | null,
-  models: Array<{ id: string; displayName?: string }>,
+  models: UnslothModelConfigInput[],
   sandboxBaseUrl: string = UNSLOTH_SANDBOX_URL
 ): string {
   let cfg: Record<string, unknown> = {};
@@ -85,8 +96,12 @@ export function buildPiModelsConfig(
     models: models.map((m) => ({
       id: m.id,
       name: m.displayName || m.id.split("/").pop() || m.id,
-      reasoning: true,
-      contextWindow: 131072,
+      reasoning: m.reasoning !== false,
+      input: m.vision === false ? ["text"] : ["text", "image"],
+      contextWindow:
+        typeof m.contextWindow === "number" && m.contextWindow > 0
+          ? m.contextWindow
+          : 131072,
       maxTokens: 32768,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     })),
@@ -98,7 +113,7 @@ export function buildPiModelsConfig(
 
 export function buildOmpModelsConfig(
   existingYaml: string | null,
-  models: Array<{ id: string; displayName?: string }>,
+  models: UnslothModelConfigInput[],
   sandboxBaseUrl: string = UNSLOTH_SANDBOX_URL
 ): string {
   const baseV1 = `${sandboxBaseUrl.replace(/\/+$/, "")}/v1`;
@@ -113,11 +128,18 @@ export function buildOmpModelsConfig(
 
   for (const m of models) {
     const name = m.displayName || m.id.split("/").pop() || m.id;
+    const reasoning = m.reasoning !== false;
+    const contextWindow =
+      typeof m.contextWindow === "number" && m.contextWindow > 0
+        ? m.contextWindow
+        : 131072;
+    const inputList = m.vision === false ? ["text"] : ["text", "image"];
     lines.push(
       `      - id: ${JSON.stringify(m.id)}`,
       `        name: ${JSON.stringify(name)}`,
-      "        reasoning: true",
-      "        contextWindow: 131072",
+      `        reasoning: ${reasoning ? "true" : "false"}`,
+      `        input: [${inputList.join(", ")}]`,
+      `        contextWindow: ${contextWindow}`,
       "        maxTokens: 32768",
       "        cost:",
       "          input: 0",
@@ -225,6 +247,11 @@ export async function listUnslothModels(opts?: {
         id?: string;
         display_name?: string;
         loaded?: boolean;
+        context_length?: number;
+        capabilities?: {
+          vision?: boolean;
+          reasoning?: boolean;
+        };
         status?: { value?: string };
       }>;
     };
@@ -234,6 +261,12 @@ export async function listUnslothModels(opts?: {
       if (typeof item.id !== "string" || !item.id.trim()) continue;
       const id = item.id.trim();
       const loaded = item.loaded === true || item.status?.value === "loaded";
+      const vision = item.capabilities?.vision !== false;
+      const reasoning = item.capabilities?.reasoning !== false;
+      const contextWindow =
+        typeof item.context_length === "number" && item.context_length > 0
+          ? item.context_length
+          : 131072;
       models.push({
         id,
         spec: formatUnslothSpec(id),
@@ -243,6 +276,9 @@ export async function listUnslothModels(opts?: {
             : id.split("/").pop() || id,
         loaded,
         status: item.status?.value || (loaded ? "loaded" : "unloaded"),
+        vision,
+        reasoning,
+        contextWindow,
       });
     }
 
@@ -407,8 +443,9 @@ providers["unsloth"] = {
         {
             "id": m["id"],
             "name": m.get("displayName") or m["id"].split("/")[-1],
-            "reasoning": True,
-            "contextWindow": 131072,
+            "reasoning": m.get("reasoning") is not False,
+            "input": ["text"] if m.get("vision") is False else ["text", "image"],
+            "contextWindow": int(m["contextWindow"]) if isinstance(m.get("contextWindow"), (int, float)) and m["contextWindow"] > 0 else 131072,
             "maxTokens": 32768,
             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
         }
@@ -432,11 +469,15 @@ block_lines = [
 ]
 for m in models:
     name = m.get("displayName") or m["id"].split("/")[-1]
+    reasoning = "true" if m.get("reasoning") is not False else "false"
+    input_yaml = "[text]" if m.get("vision") is False else "[text, image]"
+    ctx = int(m["contextWindow"]) if isinstance(m.get("contextWindow"), (int, float)) and m["contextWindow"] > 0 else 131072
     block_lines.extend([
         f"      - id: {json.dumps(m['id'])}",
         f"        name: {json.dumps(name)}",
-        "        reasoning: true",
-        "        contextWindow: 131072",
+        f"        reasoning: {reasoning}",
+        f"        input: {input_yaml}",
+        f"        contextWindow: {ctx}",
         "        maxTokens: 32768",
         "        cost:",
         "          input: 0",
@@ -466,13 +507,19 @@ with open(omp_path, "w", encoding="utf-8") as f:
 
 export async function syncUnslothToSandbox(
   sandboxName: string,
-  models: Array<{ id: string; displayName?: string }>
+  models: UnslothModelConfigInput[]
 ): Promise<void> {
   const placeholder = await lookupUnslothPlaceholder();
   const payload = JSON.stringify(
     models.map((m) => ({
       id: m.id,
       displayName: m.displayName || m.id.split("/").pop() || m.id,
+      vision: m.vision !== false,
+      reasoning: m.reasoning !== false,
+      contextWindow:
+        typeof m.contextWindow === "number" && m.contextWindow > 0
+          ? m.contextWindow
+          : 131072,
     }))
   );
   const res = await execCmd(

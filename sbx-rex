@@ -264,9 +264,14 @@ for tok in candidates:
             mid = m.get("id")
             if not mid:
                 continue
+            caps = m.get("capabilities") if isinstance(m.get("capabilities"), dict) else {}
+            ctx = m.get("context_length")
             out.append({
                 "id": mid,
                 "name": m.get("display_name") or mid.split("/")[-1],
+                "vision": caps.get("vision") is not False,
+                "reasoning": caps.get("reasoning") is not False,
+                "contextWindow": int(ctx) if isinstance(ctx, (int, float)) and ctx > 0 else 131072,
             })
         print(json.dumps(out))
         sys.exit(0)
@@ -316,8 +321,9 @@ providers["unsloth"] = {
         {
             "id": m["id"],
             "name": m["name"],
-            "reasoning": True,
-            "contextWindow": 131072,
+            "reasoning": m.get("reasoning") is not False,
+            "input": ["text"] if m.get("vision") is False else ["text", "image"],
+            "contextWindow": int(m["contextWindow"]) if isinstance(m.get("contextWindow"), (int, float)) and m["contextWindow"] > 0 else 131072,
             "maxTokens": 32768,
             "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
         }
@@ -344,11 +350,15 @@ block_lines = [
     "    models:",
 ]
 for m in models:
+    reasoning = "true" if m.get("reasoning") is not False else "false"
+    input_yaml = "[text]" if m.get("vision") is False else "[text, image]"
+    ctx = int(m["contextWindow"]) if isinstance(m.get("contextWindow"), (int, float)) and m["contextWindow"] > 0 else 131072
     block_lines.extend([
         f"      - id: {yaml_q(m['id'])}",
         f"        name: {yaml_q(m['name'])}",
-        "        reasoning: true",
-        "        contextWindow: 131072",
+        f"        reasoning: {reasoning}",
+        f"        input: {input_yaml}",
+        f"        contextWindow: {ctx}",
         "        maxTokens: 32768",
         "        cost:",
         "          input: 0",
