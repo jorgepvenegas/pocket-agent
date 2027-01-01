@@ -12,6 +12,7 @@ const state = {
   statusMessage: null,
   sse: null,
   logs: [],
+  pendingImages: [],
   homeTimer: null,
   newForm: {
     cloneMode: true,
@@ -63,14 +64,99 @@ async function api(path, opts = {}) {
   return data;
 }
 
-// Lightweight safe Markdown renderer (fenced code, inline code, links, bold/italic, lists, headings)
-function renderMarkdown(raw) {
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|avif)(?:[?#].*)?$/i;
+
+function resolveChatImageSrc(rawSrc, sandboxName) {
+  const src = String(rawSrc || "").trim();
+  if (!src) return null;
+  if (/^https?:\/\/[^\s]+$/i.test(src)) return src;
+  if (src.startsWith("/api/sandboxes/")) return src;
+  if (!sandboxName) return null;
+
+  let clean = src;
+  if (clean.startsWith("file://")) {
+    clean = clean.slice("file://".length);
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean)) {
+    return null;
+  }
+  if (!IMAGE_EXT_RE.test(clean)) {
+    return null;
+  }
+  return `/api/sandboxes/${encodeURIComponent(sandboxName)}/image?path=${encodeURIComponent(clean)}`;
+}
+
+function normalizeImagePathForCompare(rawPath) {
+  let clean = String(rawPath || "").trim();
+  if (clean.startsWith("file://")) clean = clean.slice("file://".length);
+  clean = clean.split("?")[0].split("#")[0];
+  return clean.replace(/^\.\//, "");
+}
+
+function extractMarkdownImagePaths(raw) {
+  const found = new Set();
+  if (!raw) return found;
+  const withoutCode = String(raw)
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]+`/g, "");
+  const re = /!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+  let match;
+  while ((match = re.exec(withoutCode)) !== null) {
+    const norm = normalizeImagePathForCompare(match[1]);
+    if (norm) {
+      found.add(norm);
+      const base = norm.split("/").pop();
+      if (base) found.add(base);
+    }
+  }
+  return found;
+}
+
+function renderImageFigure({ url, alt, caption, compact = false }) {
+  const label = alt || caption || "Image";
+  const capText = caption || alt || "";
+  const figClass = compact ? "chat-image-figure compact" : "chat-image-figure";
+  return `<figure class="${figClass}"><button type="button" class="chat-image-btn" data-lightbox-src="${escapeHtml(
+    url
+  )}" data-lightbox-alt="${escapeHtml(label)}"><img class="chat-image" src="${escapeHtml(
+    url
+  )}" alt="${escapeHtml(label)}" loading="lazy" /></button>${
+    capText ? `<figcaption class="chat-image-caption">${escapeHtml(capText)}</figcaption>` : ""
+  }</figure>`;
+}
+
+// Lightweight safe Markdown renderer (fenced code, inline code, images, links, bold/italic, lists, headings)
+function renderMarkdown(raw, opts = {}) {
   if (!raw) return "";
+  const sandboxName = opts.sandboxName ?? state.currentName;
   const codeBlocks = [];
   let text = String(raw).replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = codeBlocks.length;
     codeBlocks.push({ lang: lang || "code", code });
     return `\u0000CODEBLOCK_${idx}\u0000`;
+  });
+
+  // Protect inline code spans before parsing images/links so backtick examples stay literal
+  const inlineCodes = [];
+  text = text.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(code);
+    return `\u0000INLINECODE_${idx}\u0000`;
+  });
+
+  // Extract markdown images ![alt](src) before HTML escaping
+  const imageBlocks = [];
+  text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"([^"]*)")?\)/g, (full, alt, rawSrc, title) => {
+    const resolved = resolveChatImageSrc(rawSrc, sandboxName);
+    if (!resolved) return full;
+    const idx = imageBlocks.length;
+    const fallbackName = rawSrc.split("?")[0].split("/").pop() || "";
+    imageBlocks.push({
+      url: resolved,
+      alt: alt || title || fallbackName,
+      caption: alt || title || fallbackName,
+    });
+    return `\n\u0000IMAGEBLOCK_${idx}\u0000\n`;
   });
 
   text = escapeHtml(text);
@@ -79,9 +165,6 @@ function renderMarkdown(raw) {
   text = text.replace(/^### (.+)$/gm, "<h3>$1</h3>");
   text = text.replace(/^## (.+)$/gm, "<h2>$1</h2>");
   text = text.replace(/^# (.+)$/gm, "<h1>$1</h1>");
-
-  // Inline code
-  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
 
   // Bold & italic
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -113,7 +196,7 @@ function renderMarkdown(raw) {
   };
 
   for (const line of lines) {
-    if (/^\u0000CODEBLOCK_\d+\u0000$/.test(line.trim())) {
+    if (/^\u0000(?:CODEBLOCK|IMAGEBLOCK)_\d+\u0000$/.test(line.trim())) {
       flushPara();
       closeList();
       out.push(line.trim());
@@ -140,6 +223,12 @@ function renderMarkdown(raw) {
   closeList();
 
   let html = out.join("");
+  html = html.replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, idxStr) => {
+    return `<code>${escapeHtml(inlineCodes[Number(idxStr)])}</code>`;
+  });
+  html = html.replace(/\u0000IMAGEBLOCK_(\d+)\u0000/g, (_, idxStr) => {
+    return renderImageFigure(imageBlocks[Number(idxStr)]);
+  });
   html = html.replace(/\u0000CODEBLOCK_(\d+)\u0000/g, (_, idxStr) => {
     const blk = codeBlocks[Number(idxStr)];
     const safeCode = escapeHtml(blk.code.replace(/\n$/, ""));
@@ -171,6 +260,8 @@ function showHome() {
   state.view = "home";
   state.currentName = null;
   state.currentSandbox = null;
+  state.pendingImages = [];
+  renderPendingAttachments();
   $("view-chat").classList.remove("active");
   $("view-home").classList.add("active");
   if (location.hash) history.replaceState(null, "", "/");
@@ -183,6 +274,8 @@ async function openSandbox(name) {
   clearInterval(state.homeTimer);
   state.view = "chat";
   state.currentName = name;
+  state.pendingImages = [];
+  renderPendingAttachments();
   $("view-home").classList.remove("active");
   $("view-chat").classList.add("active");
   $("chat-title").textContent = name;
@@ -422,6 +515,7 @@ function renderComposerState() {
   $("btn-send").classList.toggle("hidden", state.busy);
   $("btn-stop").classList.toggle("hidden", !state.busy);
   $("chat-input").disabled = state.busy;
+  $("btn-attach-image").disabled = state.busy;
   $("chat-status-dot").className = `status-dot ${state.busy ? "busy" : "running"}`;
   const banner = $("chat-banner");
   if (state.statusMessage) {
@@ -431,6 +525,81 @@ function renderComposerState() {
     banner.textContent = "";
     banner.classList.add("hidden");
   }
+}
+
+function renderPendingAttachments() {
+  const wrap = $("composer-attachments");
+  if (!wrap) return;
+  if (!state.pendingImages.length) {
+    wrap.classList.add("hidden");
+    wrap.innerHTML = "";
+    return;
+  }
+  wrap.classList.remove("hidden");
+  wrap.innerHTML = state.pendingImages
+    .map(
+      (img) => `
+      <div class="attach-thumb">
+        <img src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.name)}" />
+        <button type="button" class="attach-remove" data-remove-img="${escapeHtml(
+          img.id
+        )}" aria-label="Remove image">✕</button>
+      </div>`
+    )
+    .join("");
+  wrap.querySelectorAll("[data-remove-img]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.getAttribute("data-remove-img");
+      state.pendingImages = state.pendingImages.filter((i) => i.id !== id);
+      renderPendingAttachments();
+    });
+  });
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error(`Failed to read ${file.name || "image"}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function addPendingImageFiles(files) {
+  const list = Array.from(files || []).filter((f) => f && f.type && f.type.startsWith("image/"));
+  if (!list.length) return;
+  const maxTotal = 6;
+  const maxBytes = 15 * 1024 * 1024;
+  for (const file of list) {
+    if (state.pendingImages.length >= maxTotal) {
+      showToast(`Up to ${maxTotal} images per message`);
+      break;
+    }
+    if (file.size > maxBytes) {
+      showToast(`${file.name || "Image"} exceeds 15MB limit`);
+      continue;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      state.pendingImages.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        name: file.name || `image-${state.pendingImages.length + 1}.png`,
+        mimeType: file.type || "image/png",
+        dataUrl,
+      });
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+  renderPendingAttachments();
+}
+
+function openLightbox(src, alt) {
+  $("lightbox-img").src = src;
+  $("lightbox-img").alt = alt || "";
+  $("lightbox-caption").textContent = alt || "";
+  $("lightbox-open").href = src;
+  $("modal-lightbox").classList.remove("hidden");
 }
 
 function isNearBottom(el) {
@@ -459,7 +628,20 @@ function renderMessages(forceScroll = false) {
   container.innerHTML = state.messages
     .map((m) => {
       if (m.role === "user") {
-        return `<div class="msg msg-user">${escapeHtml(m.content)}</div>`;
+        const userImgs = (m.images || []).length
+          ? `<div class="msg-images user-images">${m.images
+              .map((img) =>
+                renderImageFigure({
+                  url: img.url,
+                  alt: img.alt || "Attached image",
+                  caption: img.alt || "",
+                  compact: true,
+                })
+              )
+              .join("")}</div>`
+          : "";
+        const textHtml = m.content ? `<div class="msg-user-text">${escapeHtml(m.content)}</div>` : "";
+        return `<div class="msg msg-user">${userImgs}${textHtml}</div>`;
       }
       const thinkKey = `think-${m.id}`;
       const thinkingHtml = m.thinking
@@ -488,6 +670,18 @@ function renderMessages(forceScroll = false) {
           const bodyParts = [];
           if (argsPretty) bodyParts.push(`Args:\n${argsPretty}`);
           if (t.output) bodyParts.push(`Output:\n${t.output}`);
+          const toolImgsHtml = (t.images || []).length
+            ? `<div class="tool-images">${t.images
+                .map((img) =>
+                  renderImageFigure({
+                    url: img.url,
+                    alt: img.alt || t.name,
+                    caption: img.path || img.alt || "",
+                    compact: true,
+                  })
+                )
+                .join("")}</div>`
+            : "";
           return `<details class="collapsible" data-detail-key="${escapeHtml(key)}"${
             openDetails.has(key) ? " open" : ""
           }>
@@ -498,10 +692,29 @@ function renderMessages(forceScroll = false) {
               </span>
               <span class="tool-status ${escapeHtml(t.status)}">${escapeHtml(statusLabel)}</span>
             </summary>
-            <div class="collapsible-body">${escapeHtml(bodyParts.join("\n\n") || "(no output)")}</div>
+            <div class="collapsible-body">${escapeHtml(bodyParts.join("\n\n") || "(no output)")}${toolImgsHtml}</div>
           </details>`;
         })
         .join("");
+
+      const embeddedPaths = extractMarkdownImagePaths(m.content);
+      const extraAssistantImages = (m.images || []).filter((img) => {
+        if (!img.path) return true;
+        const norm = normalizeImagePathForCompare(img.path);
+        const base = norm.split("/").pop();
+        return !embeddedPaths.has(norm) && !(base && embeddedPaths.has(base));
+      });
+      const extraImgsHtml = extraAssistantImages.length
+        ? `<div class="msg-images">${extraAssistantImages
+            .map((img) =>
+              renderImageFigure({
+                url: img.url,
+                alt: img.alt || "Image",
+                caption: img.path || img.alt || "",
+              })
+            )
+            .join("")}</div>`
+        : "";
 
       const streamingTag =
         m.status === "streaming"
@@ -520,7 +733,8 @@ function renderMessages(forceScroll = false) {
           </div>
           ${thinkingHtml}
           ${toolsHtml}
-          ${m.content ? `<div class="msg-content">${renderMarkdown(m.content)}</div>` : ""}
+          ${extraImgsHtml}
+          ${m.content ? `<div class="msg-content">${renderMarkdown(m.content, { sandboxName: state.currentName })}</div>` : ""}
           ${errHtml}
         </div>`;
     })
@@ -615,6 +829,9 @@ function connectSSE(name) {
         const idx = msg.tool_calls.findIndex((t) => t.id === data.tool.id);
         if (idx >= 0) msg.tool_calls[idx] = data.tool;
         else msg.tool_calls.push(data.tool);
+        if (Array.isArray(data.images)) {
+          msg.images = data.images;
+        }
         scheduleRenderMessages();
       }
     });
@@ -653,23 +870,36 @@ async function sendPrompt(e) {
   if (state.busy || !state.currentName) return;
   const input = $("chat-input");
   const prompt = input.value.trim();
-  if (!prompt) return;
+  const attachments = [...state.pendingImages];
+  if (!prompt && !attachments.length) return;
 
   input.value = "";
   autoGrowTextarea(input);
+  state.pendingImages = [];
+  renderPendingAttachments();
   state.busy = true;
   renderComposerState();
 
   try {
+    const payload = { prompt };
+    if (attachments.length) {
+      payload.images = attachments.map((img) => ({
+        name: img.name,
+        mimeType: img.mimeType,
+        data: img.dataUrl,
+      }));
+    }
     const data = await api(`/api/sandboxes/${encodeURIComponent(state.currentName)}/messages`, {
       method: "POST",
-      body: JSON.stringify({ prompt }),
+      body: JSON.stringify(payload),
     });
     if (data.userMessage) findOrAddMessage(data.userMessage);
     if (data.assistantMessage) findOrAddMessage(data.assistantMessage);
     renderMessages(true);
   } catch (err) {
     state.busy = false;
+    state.pendingImages = attachments;
+    renderPendingAttachments();
     renderComposerState();
     input.value = prompt;
     showToast(err.message);
@@ -961,6 +1191,57 @@ function init() {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth >= 640) {
       e.preventDefault();
       $("chat-form").requestSubmit();
+    }
+  });
+  chatInput.addEventListener("paste", (e) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files = [];
+    for (const item of items) {
+      if (item.kind === "file" && item.type.startsWith("image/")) {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length) {
+      e.preventDefault();
+      void addPendingImageFiles(files);
+    }
+  });
+
+  $("btn-attach-image").addEventListener("click", () => {
+    $("chat-file-input").click();
+  });
+  $("chat-file-input").addEventListener("change", (e) => {
+    const input = e.target;
+    if (input.files && input.files.length) {
+      void addPendingImageFiles(input.files);
+      input.value = "";
+    }
+  });
+
+  // Delegated lightbox trigger and broken-image fallback inside chat messages
+  $("chat-messages").addEventListener("click", (e) => {
+    const btn = e.target.closest?.("[data-lightbox-src]");
+    if (!btn) return;
+    openLightbox(
+      btn.getAttribute("data-lightbox-src") || "",
+      btn.getAttribute("data-lightbox-alt") || ""
+    );
+  });
+  $("chat-messages").addEventListener(
+    "error",
+    (e) => {
+      const target = e.target;
+      if (target && target.classList?.contains("chat-image")) {
+        target.closest(".chat-image-figure")?.classList.add("broken");
+      }
+    },
+    true
+  );
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !$("modal-lightbox").classList.contains("hidden")) {
+      closeModal("modal-lightbox");
     }
   });
 

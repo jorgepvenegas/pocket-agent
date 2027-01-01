@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { getAdapter } from "./adapters/index.ts";
 import { StateDB } from "./db.ts";
+import { decodeImageBase64, defaultMediaDir, MediaStore } from "./media.ts";
 import { TurnRunner } from "./runner.ts";
 import {
   assertValidSandboxName,
@@ -13,9 +14,11 @@ import {
   inspectSandbox,
   listCodeRepos,
   listLiveSandboxes,
+  readSandboxImage,
   runSandboxShell,
+  uploadSandboxImage,
 } from "./sbx.ts";
-import type { AgentType, SandboxSummary } from "./types.ts";
+import type { AgentType, ImageAttachment, SandboxSummary } from "./types.ts";
 import { listUnslothModels } from "./unsloth.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dir, "../public");
@@ -75,10 +78,23 @@ function serveStatic(pathname: string): Response | null {
   });
 }
 
+function imageResponse(bytes: Uint8Array, mimeType: string, cacheControl: string): Response {
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      "Content-Type": mimeType,
+      "Cache-Control": cacheControl,
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+    },
+  });
+}
+
 export function createServer(dbPath?: string) {
   const db = new StateDB(dbPath);
   db.recoverStaleRuns();
-  const runner = new TurnRunner(db);
+  const media = new MediaStore(defaultMediaDir(dbPath));
+  const runner = new TurnRunner(db, media);
   const creatingSandboxes = new Map<
     string,
     { agent: AgentType; model: string | null; repoName: string | null; cloneMode: boolean; createdAt: number }
@@ -246,11 +262,12 @@ export function createServer(dbPath?: string) {
         }
       }
 
-      // Per-sandbox routes: /api/sandboxes/:name[/subresource]
-      const sbxMatch = pathname.match(/^\/api\/sandboxes\/([^/]+)(?:\/([^/]+))?$/);
+      // Per-sandbox routes: /api/sandboxes/:name[/subresource[/arg]]
+      const sbxMatch = pathname.match(/^\/api\/sandboxes\/([^/]+)(?:\/([^/]+)(?:\/([^/]+))?)?$/);
       if (sbxMatch) {
         const name = assertValidSandboxName(decodeURIComponent(sbxMatch[1]));
         const sub = sbxMatch[2] || "";
+        const subArg = sbxMatch[3] ? decodeURIComponent(sbxMatch[3]) : "";
 
         // PATCH /api/sandboxes/:name (switch agent/model)
         if (!sub && method === "PATCH") {
@@ -278,7 +295,28 @@ export function createServer(dbPath?: string) {
           }
           await destroySandboxHost(name);
           db.deleteSandbox(name);
+          media.deleteSandbox(name);
           return json({ ok: true, name });
+        }
+
+        // GET /api/sandboxes/:name/image?path=...
+        if (sub === "image" && !subArg && method === "GET") {
+          const rawPath = url.searchParams.get("path") || "";
+          if (!rawPath.trim()) {
+            return errorJson("Query parameter 'path' is required", 400);
+          }
+          const workingDir = await resolveWorkingDir(name);
+          const { bytes, mimeType } = await readSandboxImage(name, workingDir, rawPath);
+          return imageResponse(bytes, mimeType, "private, max-age=60");
+        }
+
+        // GET /api/sandboxes/:name/media/:file
+        if (sub === "media" && subArg && method === "GET") {
+          const found = media.read(name, subArg);
+          if (!found) {
+            return errorJson("Image not found", 404);
+          }
+          return imageResponse(found.bytes, found.mimeType, "private, max-age=86400, immutable");
         }
 
         // GET /api/sandboxes/:name/messages
@@ -307,8 +345,12 @@ export function createServer(dbPath?: string) {
         if (sub === "messages" && method === "POST") {
           const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
           const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-          if (!prompt) {
-            return errorJson("Prompt is required", 400);
+          const rawImages = Array.isArray(body.images) ? body.images : [];
+          if (!prompt && rawImages.length === 0) {
+            return errorJson("Prompt or image is required", 400);
+          }
+          if (rawImages.length > 6) {
+            return errorJson("At most 6 images can be attached per message", 400);
           }
           const workingDir = await resolveWorkingDir(name);
           const agent = body.agent ? parseAgent(body.agent) : undefined;
@@ -327,9 +369,44 @@ export function createServer(dbPath?: string) {
             }
           }
 
+          const userImages: ImageAttachment[] = [];
+          const uploadedPaths: string[] = [];
+          for (const item of rawImages) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.data !== "string" || !rec.data.trim()) {
+              return errorJson("Each attached image must include base64 data", 400);
+            }
+            const imgName =
+              typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "image.png";
+            const imgMime = typeof rec.mimeType === "string" ? rec.mimeType : undefined;
+            const { bytes, mimeType } = decodeImageBase64(rec.data, imgMime);
+            const sandboxPath = await uploadSandboxImage(name, imgName, bytes);
+            const saved = media.saveBytes({
+              sandboxName: name,
+              bytes,
+              mimeType,
+              alt: imgName,
+              path: sandboxPath,
+            });
+            userImages.push(saved);
+            uploadedPaths.push(sandboxPath);
+          }
+
+          const promptForAgent =
+            uploadedPaths.length > 0
+              ? [
+                  ...uploadedPaths.map((p) => `[Attached image: ${p}]`),
+                  "",
+                  prompt || "Please inspect the attached image(s).",
+                ].join("\n")
+              : prompt;
+
           const started = await runner.startTurn({
             sandboxName: name,
             prompt,
+            promptForAgent,
+            userImages,
             agent,
             model,
             workingDir,
@@ -491,12 +568,16 @@ export function createServer(dbPath?: string) {
       return errorJson("Not found", 404);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const status = msg.includes("already running") ? 409 : 400;
+      const explicitStatus =
+        err && typeof err === "object" && "status" in err && typeof err.status === "number"
+          ? err.status
+          : null;
+      const status = explicitStatus ?? (msg.includes("already running") ? 409 : 400);
       return errorJson(msg, status);
     }
   }
 
-  return { db, runner, handleRequest };
+  return { db, media, runner, handleRequest };
 }
 
 if (import.meta.main) {

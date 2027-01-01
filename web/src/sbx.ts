@@ -1,7 +1,8 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { shellQuote } from "./adapters/types.ts";
+import { MAX_IMAGE_BYTES, mimeForImagePath } from "./media.ts";
 import type { RepoInfo, SbxLiveInfo } from "./types.ts";
 
 export const REPO_ROOT = resolve(import.meta.dir, "../..");
@@ -361,4 +362,172 @@ export async function cancelRemoteRun(sandboxName: string, runId: string): Promi
   const pidFile = `/tmp/sbx-web-run-${runId.replace(/[^a-zA-Z0-9_-]/g, "")}.pid`;
   const cmd = `if [ -f ${shellQuote(pidFile)} ]; then pid=$(cat ${shellQuote(pidFile)}); kill -INT "$pid" 2>/dev/null || true; sleep 0.4; kill -TERM "$pid" 2>/dev/null || true; rm -f ${shellQuote(pidFile)}; fi`;
   await execCmd([...sshBaseArgs(sandboxName), cmd], { timeoutMs: 8_000 }).catch(() => {});
+}
+
+const REMOTE_READ_IMAGE_PY = `
+import os, sys
+
+working_dir = sys.argv[1]
+req_path = sys.argv[2]
+max_bytes = int(sys.argv[3])
+
+if req_path.startswith("~"):
+    target = os.path.expanduser(req_path)
+elif os.path.isabs(req_path):
+    target = req_path
+else:
+    base = working_dir if working_dir and os.path.isdir(working_dir) else os.path.expanduser("~/workspace")
+    target = os.path.join(base, req_path)
+
+target = os.path.realpath(target)
+if not os.path.isfile(target):
+    sys.stderr.write("NOT_FOUND")
+    sys.exit(2)
+
+size = os.path.getsize(target)
+if size > max_bytes:
+    sys.stderr.write("TOO_LARGE")
+    sys.exit(3)
+
+with open(target, "rb") as f:
+    while True:
+        chunk = f.read(65536)
+        if not chunk:
+            break
+        sys.stdout.buffer.write(chunk)
+`;
+
+export function normalizeRequestedImagePath(rawPath: string): {
+  cleanPath: string;
+  mimeType: string;
+} {
+  let clean = rawPath.trim();
+  if (clean.startsWith("file://")) {
+    clean = clean.slice("file://".length);
+  }
+  if (!clean || clean.includes("\0")) {
+    throw new Error("Invalid image path");
+  }
+  const mimeType = mimeForImagePath(clean);
+  if (!mimeType) {
+    throw new Error("Unsupported image file extension");
+  }
+  return { cleanPath: clean, mimeType };
+}
+
+export async function readSandboxImage(
+  sandboxName: string,
+  workingDir: string,
+  rawPath: string
+): Promise<{ bytes: Uint8Array; mimeType: string }> {
+  const { cleanPath, mimeType } = normalizeRequestedImagePath(rawPath);
+
+  const proc = Bun.spawn(
+    [
+      ...sshBaseArgs(sandboxName),
+      `python3 - ${shellQuote(workingDir)} ${shellQuote(cleanPath)} ${MAX_IMAGE_BYTES}`,
+    ],
+    {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+
+  if (proc.stdin) {
+    proc.stdin.write(REMOTE_READ_IMAGE_PY);
+    proc.stdin.end();
+  }
+
+  const timer = setTimeout(() => {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }, 20_000);
+
+  try {
+    const [stdoutBuf, stderrText, exitCode] = await Promise.all([
+      new Response(proc.stdout).arrayBuffer(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+
+    if (exitCode !== 0) {
+      const code = stderrText.trim();
+      if (code === "NOT_FOUND" || exitCode === 2) {
+        const err = new Error(`Image not found: ${cleanPath}`);
+        (err as Error & { status?: number }).status = 404;
+        throw err;
+      }
+      if (code === "TOO_LARGE" || exitCode === 3) {
+        const err = new Error(`Image exceeds ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))}MB limit`);
+        (err as Error & { status?: number }).status = 413;
+        throw err;
+      }
+      throw new Error(code || `Failed to read image from sandbox (exit ${exitCode})`);
+    }
+
+    return {
+      bytes: new Uint8Array(stdoutBuf),
+      mimeType,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function uploadSandboxImage(
+  sandboxName: string,
+  filename: string,
+  bytes: Uint8Array
+): Promise<string> {
+  const rawBase = basename(filename || "image.png");
+  const ext = extname(rawBase).toLowerCase() || ".png";
+  const stem = rawBase
+    .slice(0, rawBase.length - ext.length)
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40) || "image";
+  const safeName = `${Date.now()}-${crypto.randomUUID().slice(0, 6)}-${stem}${ext}`;
+  const remotePath = `/tmp/sbx-uploads/${safeName}`;
+
+  const proc = Bun.spawn(
+    [
+      ...sshBaseArgs(sandboxName),
+      `mkdir -p /tmp/sbx-uploads && cat > ${shellQuote(remotePath)}`,
+    ],
+    {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    }
+  );
+
+  if (proc.stdin) {
+    proc.stdin.write(bytes);
+    proc.stdin.end();
+  }
+
+  const timer = setTimeout(() => {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }, 20_000);
+
+  try {
+    const [stderrText, exitCode] = await Promise.all([
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(stderrText.trim() || `Failed to upload image to sandbox (exit ${exitCode})`);
+    }
+    return remotePath;
+  } finally {
+    clearTimeout(timer);
+  }
 }

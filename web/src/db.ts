@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
   AgentType,
+  ImageAttachment,
   LogEntry,
   MessageRecord,
   MessageStatus,
@@ -27,6 +28,7 @@ interface RawMessageRow {
   content: string;
   thinking: string;
   tool_calls_json: string;
+  images_json?: string;
   status: MessageStatus;
   error: string | null;
   created_at: number;
@@ -41,6 +43,15 @@ function hydrateMessage(row: RawMessageRow): MessageRecord {
   } catch {
     toolCalls = [];
   }
+  let images: ImageAttachment[] = [];
+  if (row.images_json) {
+    try {
+      const parsed = JSON.parse(row.images_json);
+      if (Array.isArray(parsed)) images = parsed as ImageAttachment[];
+    } catch {
+      images = [];
+    }
+  }
   return {
     id: row.id,
     sandbox_name: row.sandbox_name,
@@ -51,6 +62,7 @@ function hydrateMessage(row: RawMessageRow): MessageRecord {
     content: row.content,
     thinking: row.thinking,
     tool_calls: toolCalls,
+    images,
     status: row.status,
     error: row.error,
     created_at: row.created_at,
@@ -99,6 +111,7 @@ export class StateDB {
         content TEXT NOT NULL DEFAULT '',
         thinking TEXT NOT NULL DEFAULT '',
         tool_calls_json TEXT NOT NULL DEFAULT '[]',
+        images_json TEXT NOT NULL DEFAULT '[]',
         status TEXT NOT NULL DEFAULT 'done',
         error TEXT,
         created_at INTEGER NOT NULL,
@@ -134,6 +147,14 @@ export class StateDB {
 
       CREATE INDEX IF NOT EXISTS idx_logs_sandbox ON logs(sandbox_name, id DESC);
     `);
+
+    const msgCols = this.db
+      .query<{ name: string }, []>("PRAGMA table_info(messages)")
+      .all()
+      .map((c) => c.name);
+    if (!msgCols.includes("images_json")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN images_json TEXT NOT NULL DEFAULT '[]';");
+    }
   }
 
   recoverStaleRuns(): void {
@@ -342,6 +363,7 @@ export class StateDB {
     content?: string;
     thinking?: string;
     tool_calls?: ToolCallItem[];
+    images?: ImageAttachment[];
     status?: MessageStatus;
     error?: string | null;
   }): MessageRecord {
@@ -350,8 +372,8 @@ export class StateDB {
       .query(
         `INSERT INTO messages (
           sandbox_name, run_id, role, agent, model, content, thinking,
-          tool_calls_json, status, error, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          tool_calls_json, images_json, status, error, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.sandbox_name,
@@ -362,6 +384,7 @@ export class StateDB {
         input.content ?? "",
         input.thinking ?? "",
         JSON.stringify(input.tool_calls ?? []),
+        JSON.stringify(input.images ?? []),
         input.status ?? "done",
         input.error ?? null,
         now,
@@ -377,6 +400,7 @@ export class StateDB {
       content?: string;
       thinking?: string;
       tool_calls?: ToolCallItem[];
+      images?: ImageAttachment[];
       status?: MessageStatus;
       error?: string | null;
     }
@@ -389,6 +413,7 @@ export class StateDB {
           content = ?,
           thinking = ?,
           tool_calls_json = ?,
+          images_json = ?,
           status = ?,
           error = ?,
           updated_at = ?
@@ -400,6 +425,9 @@ export class StateDB {
         patch.tool_calls !== undefined
           ? JSON.stringify(patch.tool_calls)
           : JSON.stringify(existing.tool_calls),
+        patch.images !== undefined
+          ? JSON.stringify(patch.images)
+          : JSON.stringify(existing.images),
         patch.status ?? existing.status,
         patch.error !== undefined ? patch.error : existing.error,
         Date.now(),

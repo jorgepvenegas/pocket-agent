@@ -1,7 +1,15 @@
+import { basename } from "node:path";
 import { getAdapter, type NormalizedEvent } from "./adapters/index.ts";
 import type { StateDB } from "./db.ts";
+import { MediaStore } from "./media.ts";
 import { cancelRemoteRun, sshBaseArgs } from "./sbx.ts";
-import type { AgentType, LogEntry, MessageRecord, ToolCallItem } from "./types.ts";
+import type {
+  AgentType,
+  ImageAttachment,
+  LogEntry,
+  MessageRecord,
+  ToolCallItem,
+} from "./types.ts";
 import {
   ensureUnslothModelLoaded,
   extractUnslothModelId,
@@ -31,13 +39,17 @@ interface ActiveRun {
   content: string;
   thinking: string;
   toolCalls: ToolCallItem[];
+  images: ImageAttachment[];
 }
 
 export class TurnRunner {
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly subscribers = new Map<string, Set<Subscriber>>();
 
-  constructor(private readonly db: StateDB) {}
+  constructor(
+    private readonly db: StateDB,
+    private readonly media: MediaStore = new MediaStore(null)
+  ) {}
 
   isBusy(sandboxName: string): boolean {
     return this.activeRuns.has(sandboxName);
@@ -59,6 +71,7 @@ export class TurnRunner {
           content: active.content,
           thinking: active.thinking,
           tool_calls: active.toolCalls,
+          images: active.images,
         }
       : null;
     return {
@@ -111,6 +124,8 @@ export class TurnRunner {
   async startTurn(opts: {
     sandboxName: string;
     prompt: string;
+    promptForAgent?: string;
+    userImages?: ImageAttachment[];
     agent?: AgentType;
     model?: string | null;
     workingDir: string;
@@ -160,6 +175,7 @@ export class TurnRunner {
       agent,
       model,
       content: opts.prompt,
+      images: opts.userImages ?? [],
       status: "done",
     });
 
@@ -172,15 +188,18 @@ export class TurnRunner {
       content: "",
       thinking: "",
       tool_calls: [],
+      images: [],
       status: "streaming",
     });
+
+    const agentPrompt = opts.promptForAgent ?? opts.prompt;
 
     this.db.createRun({
       id: runId,
       sandbox_name: opts.sandboxName,
       agent,
       model,
-      prompt: opts.prompt,
+      prompt: agentPrompt,
       assistant_message_id: assistantMessage.id,
     });
 
@@ -189,7 +208,7 @@ export class TurnRunner {
       sandboxName: opts.sandboxName,
       agent,
       model,
-      prompt: opts.prompt,
+      prompt: agentPrompt,
       remoteScript: spec.remoteScript,
       assistantMessageId: assistantMessage.id,
       proc: null,
@@ -199,6 +218,7 @@ export class TurnRunner {
       content: "",
       thinking: "",
       toolCalls: [],
+      images: [],
     };
     this.activeRuns.set(opts.sandboxName, active);
 
@@ -271,6 +291,7 @@ export class TurnRunner {
         content: active.content,
         thinking: active.thinking,
         tool_calls: active.toolCalls,
+        images: active.images,
       });
     };
 
@@ -352,11 +373,52 @@ export class TurnRunner {
             existing.status = evt.isError ? "error" : "done";
             if (evt.durationMs !== undefined) existing.durationMs = evt.durationMs;
           }
+
+          if (evt.images && evt.images.length > 0) {
+            const argsObj =
+              existing.args && typeof existing.args === "object"
+                ? (existing.args as Record<string, unknown>)
+                : null;
+            const sourcePath =
+              typeof argsObj?.path === "string"
+                ? argsObj.path
+                : typeof argsObj?.Path === "string"
+                  ? argsObj.Path
+                  : undefined;
+            const saved: ImageAttachment[] = [];
+            for (const rawImg of evt.images) {
+              try {
+                const attachment = this.media.saveBase64({
+                  sandboxName: active.sandboxName,
+                  data: rawImg.data,
+                  mimeType: rawImg.mimeType,
+                  alt: sourcePath ? basename(sourcePath) : `${existing.name} image`,
+                  path: sourcePath,
+                });
+                saved.push(attachment);
+                const dupIdx = sourcePath
+                  ? active.images.findIndex((img) => img.path === sourcePath)
+                  : -1;
+                if (dupIdx >= 0) {
+                  active.images[dupIdx] = attachment;
+                } else {
+                  active.images.push(attachment);
+                }
+              } catch {
+                // Skip invalid or oversized image blocks without failing the turn
+              }
+            }
+            if (saved.length > 0) {
+              existing.images = [...(existing.images ?? []), ...saved];
+            }
+          }
+
           flushToDb();
           this.publish(active.sandboxName, "tool_end", {
             runId: active.runId,
             messageId: active.assistantMessageId,
             tool: existing,
+            images: active.images,
           });
           break;
         }
@@ -511,6 +573,7 @@ export class TurnRunner {
         content: active.content,
         thinking: active.thinking,
         tool_calls: active.toolCalls,
+        images: active.images,
         status: finalStatus,
         error: errorMessage,
       });
@@ -547,6 +610,7 @@ export class TurnRunner {
         content: active.content,
         thinking: active.thinking,
         tool_calls: active.toolCalls,
+        images: active.images,
         status: finalStatus,
         error: msg,
       });

@@ -21,7 +21,7 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)
 * `sbx-rex` — Host lifecycle wrapper (`up`, `open`, `keepalive`, `down`, `setup-github`, `sync-git`, `setup-unsloth`, `sync-unsloth`).
 * `sbx-web` — Host wrapper for the mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `install-launchd`).
-* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,sbx,runner,unsloth}.ts`, `web/src/adapters/{pi,omp,agy}.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db`.
+* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,sbx,runner,unsloth,media}.ts`, `web/src/adapters/{pi,omp,agy}.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db` and media at `~/.cache/sbx-web/media/`.
 * `README.md` — Short operator quick-reference.
 
 ## Host Prerequisites & Current State

@@ -1,5 +1,10 @@
 import type { AgentType } from "../types.ts";
 
+export interface RawImageBlock {
+  data: string;
+  mimeType?: string;
+}
+
 export type NormalizedEvent =
   | { type: "session"; sessionId: string }
   | { type: "thinking_delta"; delta: string }
@@ -13,6 +18,7 @@ export type NormalizedEvent =
       output: string;
       isError: boolean;
       durationMs?: number;
+      images?: RawImageBlock[];
     }
   | { type: "done"; finalText?: string; sessionId?: string }
   | { type: "error"; message: string };
@@ -59,6 +65,43 @@ export function extractContentText(content: unknown): string {
     }
   }
   return parts.join("");
+}
+
+export function extractContentImages(content: unknown): RawImageBlock[] {
+  if (!Array.isArray(content)) return [];
+  const images: RawImageBlock[] = [];
+  for (const item of content) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.type !== "image") continue;
+
+    if (typeof rec.data === "string" && rec.data.length > 0) {
+      const mimeType =
+        typeof rec.mimeType === "string"
+          ? rec.mimeType
+          : typeof rec.mediaType === "string"
+            ? rec.mediaType
+            : typeof rec.mime_type === "string"
+              ? rec.mime_type
+              : undefined;
+      images.push({ data: rec.data, mimeType });
+      continue;
+    }
+
+    if (rec.source && typeof rec.source === "object") {
+      const src = rec.source as Record<string, unknown>;
+      if (typeof src.data === "string" && src.data.length > 0) {
+        const mimeType =
+          typeof src.media_type === "string"
+            ? src.media_type
+            : typeof src.mimeType === "string"
+              ? src.mimeType
+              : undefined;
+        images.push({ data: src.data, mimeType });
+      }
+    }
+  }
+  return images;
 }
 
 export function buildRemoteWrapper(opts: {

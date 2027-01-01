@@ -1,5 +1,6 @@
 import {
   buildRemoteWrapper,
+  extractContentImages,
   extractContentText,
   shellQuote,
   type AgentAdapter,
@@ -77,6 +78,7 @@ export function createPiLikeParser(): LineParser {
         const name = typeof obj.toolName === "string" ? obj.toolName : "tool";
         const result = obj.result as Record<string, unknown> | undefined;
         const output = extractContentText(result?.content);
+        const images = extractContentImages(result?.content);
         const durationMs = typeof obj.durationMs === "number" ? obj.durationMs : undefined;
         events.push({
           type: "tool_end",
@@ -85,6 +87,7 @@ export function createPiLikeParser(): LineParser {
           output,
           isError: Boolean(obj.isError),
           durationMs,
+          ...(images.length > 0 ? { images } : {}),
         });
         return events;
       }

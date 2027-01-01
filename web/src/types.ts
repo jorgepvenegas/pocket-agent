@@ -3,6 +3,13 @@ export type AgentType = "pi" | "omp" | "agy";
 export type MessageStatus = "streaming" | "done" | "error" | "cancelled";
 export type RunStatus = "running" | "done" | "error" | "cancelled";
 
+export interface ImageAttachment {
+  url: string;
+  mimeType: string;
+  alt?: string;
+  path?: string;
+}
+
 export interface ToolCallItem {
   id: string;
   name: string;
@@ -10,6 +17,7 @@ export interface ToolCallItem {
   output: string;
   status: "running" | "done" | "error";
   durationMs?: number;
+  images?: ImageAttachment[];
 }
 
 export interface SandboxRecord {
@@ -37,6 +45,7 @@ export interface MessageRecord {
   content: string;
   thinking: string;
   tool_calls: ToolCallItem[];
+  images: ImageAttachment[];
   status: MessageStatus;
   error: string | null;
   created_at: number;

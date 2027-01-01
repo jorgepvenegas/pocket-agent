@@ -1,12 +1,19 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agyAdapter } from "../src/adapters/agy.ts";
 import { ompAdapter } from "../src/adapters/omp.ts";
 import { piAdapter } from "../src/adapters/pi.ts";
 import { shellQuote, type NormalizedEvent } from "../src/adapters/types.ts";
 import { StateDB } from "../src/db.ts";
-import { assertValidSandboxName, generateSandboxName } from "../src/sbx.ts";
+import { decodeImageBase64, MediaStore, mimeForImagePath } from "../src/media.ts";
+import {
+  assertValidSandboxName,
+  generateSandboxName,
+  normalizeRequestedImagePath,
+} from "../src/sbx.ts";
 import { createServer } from "../src/server.ts";
 import {
   buildOmpModelsConfig,
@@ -159,6 +166,38 @@ describe("Agent adapters", () => {
     });
     expect(agyCmd.remoteScript).toContain("agy --dangerously-skip-permissions --output-format stream-json --conversation='conv-123' -p=\"$PROMPT\"");
   });
+
+  test("pi/omp parser extracts image blocks from tool_execution_end results", () => {
+    const parser = piAdapter.createParser();
+    const tinyPngB64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const events = parser.parseLine(
+      JSON.stringify({
+        type: "tool_execution_end",
+        toolCallId: "call_img_1",
+        toolName: "read",
+        isError: false,
+        durationMs: 12,
+        result: {
+          content: [
+            { type: "text", text: "Read image file /home/agent/workspace/ui.png [image/png]" },
+            { type: "image", data: tinyPngB64, mimeType: "image/png" },
+          ],
+        },
+      })
+    );
+    expect(events).toEqual([
+      {
+        type: "tool_end",
+        id: "call_img_1",
+        name: "read",
+        output: "Read image file /home/agent/workspace/ui.png [image/png]",
+        isError: false,
+        durationMs: 12,
+        images: [{ data: tinyPngB64, mimeType: "image/png" }],
+      },
+    ]);
+  });
 });
 
 describe("StateDB & helpers", () => {
@@ -237,8 +276,113 @@ describe("StateDB & helpers", () => {
         })
       );
       expect(badPrompt.status).toBe(400);
+
+      const missingImagePath = await handleRequest(
+        new Request("http://localhost/api/sandboxes/demo/image")
+      );
+      expect(missingImagePath.status).toBe(400);
+
+      const badExt = await handleRequest(
+        new Request("http://localhost/api/sandboxes/demo/image?path=/etc/passwd")
+      );
+      expect(badExt.status).toBe(400);
+
+      const missingMedia = await handleRequest(
+        new Request("http://localhost/api/sandboxes/demo/media/does-not-exist.png")
+      );
+      expect(missingMedia.status).toBe(404);
     } finally {
       db.close();
+    }
+  });
+
+  test("MediaStore, image validation, DB migration, and /media route", async () => {
+    const tinyPngB64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const decoded = decodeImageBase64(`data:image/png;base64,${tinyPngB64}`);
+    expect(decoded.mimeType).toBe("image/png");
+    expect(decoded.bytes.byteLength).toBeGreaterThan(20);
+
+    expect(mimeForImagePath("/home/agent/workspace/shot.png")).toBe("image/png");
+    expect(mimeForImagePath("/home/agent/workspace/secret.env")).toBeNull();
+    expect(normalizeRequestedImagePath("file:///tmp/shot.webp")).toEqual({
+      cleanPath: "/tmp/shot.webp",
+      mimeType: "image/webp",
+    });
+    expect(() => normalizeRequestedImagePath("/etc/hosts")).toThrow();
+
+    const { db, media, handleRequest } = createServer(":memory:");
+    try {
+      const saved = media.saveBase64({
+        sandboxName: "demo",
+        data: tinyPngB64,
+        mimeType: "image/png",
+        alt: "shot.png",
+        path: "/home/agent/workspace/shot.png",
+      });
+      expect(saved.url).toMatch(/^\/api\/sandboxes\/demo\/media\/.+\.png$/);
+
+      const res = await handleRequest(new Request(`http://localhost${saved.url}`));
+      expect(res.status).toBe(200);
+      expect(res.headers.get("content-type")).toBe("image/png");
+      expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(res.headers.get("content-security-policy")).toContain("sandbox");
+      const outBuf = new Uint8Array(await res.arrayBuffer());
+      expect(outBuf).toEqual(decoded.bytes);
+
+      const msg = db.createMessage({
+        sandbox_name: "demo",
+        role: "assistant",
+        content: "![shot](/home/agent/workspace/shot.png)",
+        images: [saved],
+      });
+      expect(db.getMessage(msg.id)?.images).toEqual([saved]);
+
+      media.deleteSandbox("demo");
+      const afterDelete = await handleRequest(new Request(`http://localhost${saved.url}`));
+      expect(afterDelete.status).toBe(404);
+    } finally {
+      db.close();
+    }
+
+    // Verify legacy DB without images_json migrates cleanly
+    const tmpDir = mkdtempSync(join(tmpdir(), "sbx-web-test-"));
+    const legacyPath = join(tmpDir, "state.db");
+    try {
+      const legacy = new Database(legacyPath, { create: true });
+      legacy.exec(`
+        CREATE TABLE messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          sandbox_name TEXT NOT NULL,
+          run_id TEXT,
+          role TEXT NOT NULL,
+          agent TEXT,
+          model TEXT,
+          content TEXT NOT NULL DEFAULT '',
+          thinking TEXT NOT NULL DEFAULT '',
+          tool_calls_json TEXT NOT NULL DEFAULT '[]',
+          status TEXT NOT NULL DEFAULT 'done',
+          error TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      legacy.close();
+
+      const migrated = new StateDB(legacyPath);
+      try {
+        const m = migrated.createMessage({
+          sandbox_name: "demo",
+          role: "user",
+          content: "hello",
+          images: [{ url: "/api/sandboxes/demo/media/a.png", mimeType: "image/png" }],
+        });
+        expect(migrated.getMessage(m.id)?.images).toHaveLength(1);
+      } finally {
+        migrated.close();
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
