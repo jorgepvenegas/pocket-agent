@@ -71,4 +71,4 @@ git fetch sandbox-my-task
 
 * **Mobile PWA (Tailscale Serve):** `./sbx-web start --serve` exposes the Bun PWA over HTTPS on your Tailnet (`tailscale serve`). Sandboxes stay off Tailscale and credentials stay host-side via `sbx secret`.
 * **Local (Rex for Mac):** connect directly to `ssh://<name>.sbx` via **Settings → Remote Hosts**, or run `rex -S <name> ls`.
-* **Remote Terminal (Rex Tailscale):** in Rex on iOS or another Mac, add **`https://pro-rex.tail76a656.ts.net`** (this Mac's built-in Rex Tailscale node). Any `./sbx-rex open <name>` session shows up there directly, and `caffeinate -s` keeps the Mac awake on AC power while a sandbox keepalive is active.
+* **Remote Terminal (Rex Tailscale):** in Rex on iOS or another Mac, add **`https://<your-rex-node>.<your-tailnet>.ts.net`** (this Mac's built-in Rex Tailscale node). Any `./sbx-rex open <name>` session shows up there directly, and `caffeinate -s` keeps the Mac awake on AC power while a sandbox keepalive is active.

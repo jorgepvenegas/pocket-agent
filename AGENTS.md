@@ -7,7 +7,7 @@ Context for coding agents iterating on this repo.
 Run unattended autonomous **`pi`** coding agent runs inside isolated local microVMs on Apple Silicon macOS 26 using **Docker Sandboxes (`sbx`)**, accessed via **Rex**:
 
 * **Local (Mac):** `sbx setup ssh` exposes every sandbox at `ssh://<name>.sbx` (no port forwarding, no `--allow-anonymous`, auto-wakes stopped VMs). Registered in `rex hosts` per sandbox.
-* **Remote (iPhone / other Macs):** Connect Rex to this MacBook's built-in Rex Tailscale node (`https://pro-rex.tail76a656.ts.net`), then enter sandboxes via `ssh <name>.sbx` or `./sbx-rex open <name>`.
+* **Remote (iPhone / other Macs):** Connect Rex to this MacBook's built-in Rex Tailscale node (`https://<your-rex-node>.<your-tailnet>.ts.net`), then enter sandboxes via `ssh <name>.sbx` or `./sbx-rex open <name>`.
 * **Security boundary:** Sandboxes intentionally do **not** run Tailscale. Outbound traffic goes through `sbx`'s egress proxy, and API credentials stay on the host via `sbx secret` placeholder injection.
 
 ## Repository Layout
@@ -28,7 +28,7 @@ Run unattended autonomous **`pi`** coding agent runs inside isolated local micro
 * **Buildx:** Local v3 kit builds require a `docker-container` Buildx driver (currently configured as `sbx-builder`, set active). The default `docker` driver fails with `OCI exporter is not supported`.
 * **SSH:** `sbx setup ssh` manages `~/.ssh/config` for `*.sbx` via `sandboxd.sock`.
 * **Secrets:** GitHub (`github` service secret via `./sbx-rex setup-github`, dynamically resolved via `/opt/homebrew/bin/gh auth token`), DeepSeek (`DEEPSEEK_API_KEY` for `api.deepseek.com`), and local Unsloth Studio (`UNSLOTH_API_KEY` for `host.docker.internal, localhost`, with `sbx settings set secret.allowPlaintextHTTP localhost`) are configured in `sbx secret`. Never hardcode or copy raw secrets into the repo or sandbox filesystem—always use `sbx secret` (and host-only `~/.cache/sbx-rex/unsloth.key` for host-side `sbx-web` / `sbx-rex` Unsloth API calls). `./sbx-rex up` (and `sync-git`) syncs host git `user.name`/`user.email`, rewrites `git@github.com:` / `ssh://git@github.com/` to `https://github.com/`, and configures `gh auth setup-git` so SSH-origin repos work over HTTPS proxy auth without exposing host SSH keys.
-* **Rex Tailscale:** The Mac's Rex server already runs built-in Tailscale (`https://pro-rex.tail76a656.ts.net`); the standalone macOS Tailscale app does not need to be running on the host.
+* **Rex Tailscale:** The Mac's Rex server already runs built-in Tailscale (`https://<your-rex-node>.<your-tailnet>.ts.net`); the standalone macOS Tailscale app does not need to be running on the host.
 
 ## Known Gotchas (Already Solved — Don't Regress)
 
