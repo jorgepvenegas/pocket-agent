@@ -15,7 +15,7 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
 * `agents/agents.yaml` — `sbx` v3 workload kit descriptor (`# syntax=docker/sandbox-kit:3`, `kind: workload`, `com.docker.sandbox/sbx@1`, runtime network allowlist).
 * `agents/agents.dockerfile` — Unified image built on `docker.io/sbx/shell:latest`:
   * Latest Node copied from `docker.io/library/node:trixie-slim` (with `libatomic1` + `unzip`)
-  * `pi` (`@earendil-works/pi-coding-agent@latest`)
+  * `pi` (`@earendil-works/pi-coding-agent@latest`) + `npm:pi-web-access` (preinstalled as `agent` for keyless web search & page fetch)
   * `omp` (`https://omp.sh/install`, `--binary` → `/usr/local/bin/omp`)
   * `agy` (`https://antigravity.google/cli/install.sh` → `/usr/local/bin/agy`)
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)

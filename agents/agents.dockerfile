@@ -32,5 +32,11 @@ RUN export HOME=/root \
 
 USER agent
 WORKDIR /home/agent/workspace
+
+# Preinstall keyless web search & page fetch extension for pi
+RUN pi install npm:pi-web-access \
+ && rm -rf /home/agent/.npm /home/agent/.cache \
+ && pi list
+
 ENTRYPOINT ["bash"]
 CMD ["-l"]
