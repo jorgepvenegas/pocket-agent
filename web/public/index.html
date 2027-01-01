@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/app.css?v=7" />
+  <link rel="stylesheet" href="/app.css?v=8" />
 </head>
 <body>
   <div id="app" class="app">
@@ -27,6 +27,7 @@
           <button id="btn-new-sandbox" class="btn btn-primary btn-sm">+ New</button>
         </div>
       </header>
+      <div id="home-provider-banner" class="home-notice hidden" role="status"></div>
       <main id="sandbox-list" class="scroll-body list-body"></main>
     </section>
 
@@ -49,6 +50,14 @@
           <button id="btn-open-menu" class="icon-btn" title="Sandbox settings" aria-label="Menu">⋯</button>
         </div>
       </header>
+
+      <div id="session-bar" class="session-bar hidden" aria-label="Conversation threads">
+        <div id="session-tabs" class="session-tabs" role="tablist"></div>
+        <div class="session-bar-actions">
+          <button id="btn-manage-session" type="button" class="session-action-btn" title="Thread options" aria-label="Thread options">✎</button>
+          <button id="btn-new-session" type="button" class="session-new-btn" title="New thread" aria-label="New thread">+ New</button>
+        </div>
+      </div>
 
       <div id="context-bar" class="context-bar hidden" aria-label="Context window usage">
         <button
@@ -90,6 +99,14 @@
 
       <footer class="composer-wrap">
         <div id="chat-banner" class="banner hidden"></div>
+        <div id="chat-queue" class="chat-queue hidden" aria-label="Queued messages"></div>
+        <div id="composer-busy-bar" class="composer-busy-bar hidden">
+          <span class="busy-bar-label">Running · next message:</span>
+          <div class="busy-mode-toggle" role="radiogroup" aria-label="Submission mode while busy">
+            <button type="button" class="busy-mode-btn active" data-when-busy="followUp" role="radio" aria-checked="true">Queue</button>
+            <button type="button" class="busy-mode-btn" data-when-busy="steer" role="radio" aria-checked="false">Steer</button>
+          </div>
+        </div>
         <div id="composer-attachments" class="composer-attachments hidden"></div>
         <form id="chat-form" class="composer">
           <input id="chat-file-input" type="file" accept="image/*" multiple class="hidden" />
@@ -252,11 +269,47 @@
 
           <div class="divider"></div>
 
+          <div class="field">
+            <span class="field-label">Thread Context</span>
+            <p class="muted small">Compact summarizes older turns to free context window; Reset starts a fresh context while keeping visible history.</p>
+            <div class="menu-action-row">
+              <button id="btn-menu-compact" type="button" class="btn btn-ghost">Compact Context</button>
+              <button id="btn-menu-reset" type="button" class="btn btn-ghost">Reset Context</button>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
           <div class="danger-zone">
             <p class="muted small">Stops keepalive, removes the microVM and Rex host entry, and deletes local chat history for this sandbox.</p>
             <button id="btn-delete-sandbox" type="button" class="btn btn-danger btn-block">Delete Sandbox</button>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- THREAD SETTINGS SHEET -->
+    <div id="modal-session" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-session-title">
+      <div class="modal-backdrop" data-close="modal-session"></div>
+      <div class="sheet">
+        <div class="sheet-header">
+          <h3 id="modal-session-title">Thread Settings</h3>
+          <button class="icon-btn" data-close="modal-session" aria-label="Close">✕</button>
+        </div>
+        <form id="form-session-edit" class="sheet-body form-stack">
+          <label class="field">
+            <span class="field-label">Thread Title</span>
+            <input id="session-title-input" type="text" maxlength="80" placeholder="Main" autocomplete="off" />
+          </label>
+          <button id="btn-save-session-title" type="submit" class="btn btn-primary btn-block">Save Title</button>
+
+          <div class="divider"></div>
+
+          <div class="danger-zone">
+            <p class="muted small">Removes this thread from the sandbox tab bar. If it is the last thread, a fresh thread is started automatically.</p>
+            <button id="btn-archive-session" type="button" class="btn btn-danger btn-block">Archive Thread</button>
+          </div>
+        </form>
       </div>
     </div>
 
@@ -280,6 +333,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="/app.js?v=7"></script>
+  <script type="module" src="/app.js?v=8"></script>
 </body>
 </html>
