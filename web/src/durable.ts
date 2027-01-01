@@ -29,6 +29,7 @@ import {
   type ImageProcessor,
 } from "@earendil-works/pi-durable/tools";
 import { SandboxEnvPool } from "./env-pool.ts";
+import { createOrchestratorExtension } from "./extensions/orchestrator.ts";
 import { createSbxContextExtension, SbxSessionDoc } from "./extensions/sbx-context.ts";
 import { createUnslothAutoloadExtension } from "./extensions/unsloth-autoload.ts";
 import {
@@ -251,6 +252,15 @@ export class DurableRuntime {
         },
       })
     );
+    registry.install(
+      createOrchestratorExtension({
+        hostDb: opts.hostDb,
+        getHarness: () => runtimeRef?.harness ?? null,
+        onSessionsChanged: (sandboxName) => {
+          runtimeRef?.broadcastSessions(sandboxName);
+        },
+      })
+    );
 
     const defaultSettings: HarnessSettings = {
       compaction: {
@@ -390,6 +400,16 @@ export class DurableRuntime {
     return this.transientStatus.get(conversationId) ?? null;
   }
 
+  broadcastSessions(sandboxName: string): void {
+    if (!this.subscribers.has(sandboxName)) return;
+    void this.listSessions(sandboxName)
+      .then((sessions) => {
+        const activeSessionId = this.hostDb.getSandbox(sandboxName)?.active_conversation_id ?? null;
+        this.publish(sandboxName, "sessions", { activeSessionId, sessions });
+      })
+      .catch(() => {});
+  }
+
   async getExecutionEnv(sandboxName: string, cwd: string): Promise<ExecutionEnv | undefined> {
     if (this.envFactory) {
       return this.envFactory(sandboxName, cwd);
@@ -452,7 +472,11 @@ export class DurableRuntime {
     }
 
     const existing = this.hostDb.listSessions(sandboxName);
-    for (const row of existing) {
+    const ordered = [
+      ...existing.filter((r) => r.kind === "user"),
+      ...existing.filter((r) => r.kind !== "user"),
+    ];
+    for (const row of ordered) {
       const conv = await this.harness.conversation(
         row.conversation_id as ConversationId,
         BACKGROUND_CONTEXT
@@ -510,6 +534,10 @@ export class DurableRuntime {
       doc.profile = profile;
       doc.title = title;
       doc.createdAt = now;
+      doc.parentConversationId = opts?.forkFromSessionId ?? null;
+      doc.kind = "user";
+      doc.workerName = null;
+      doc.depth = 0;
     };
 
     let conv: Conversation;
@@ -539,6 +567,8 @@ export class DurableRuntime {
       conversation_id: conv.id,
       sandbox_name: sandboxName,
       title,
+      parent_conversation_id: opts?.forkFromSessionId ?? null,
+      kind: "user",
     });
     if (sbx) {
       this.hostDb.setActiveConversation(sandboxName, conv.id);
@@ -555,6 +585,8 @@ export class DurableRuntime {
     return {
       id: conv.id,
       title,
+      parentConversationId: opts?.forkFromSessionId ?? null,
+      kind: "user",
       busy: false,
       model: formatModelRef(modelRef),
       thinkingLevel: opts?.thinkingLevel ?? null,
@@ -596,6 +628,8 @@ export class DurableRuntime {
       summaries.push({
         id: row.conversation_id,
         title: row.title,
+        parentConversationId: row.parent_conversation_id,
+        kind: row.kind,
         busy,
         model,
         thinkingLevel,
@@ -715,13 +749,8 @@ export class DurableRuntime {
     convId: number
   ): Promise<{ ok: true; activeSessionId: number | null }> {
     const conv = await this.verifySandboxSession(sandboxName, convId);
-    // Best-effort abort if busy before archiving
-    const live = await this.harness
-      .snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT)
-      .catch(() => undefined);
-    if (live?.run) {
-      await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
-    }
+    // Abort both foreground runs and any background worker anchors owned by this session
+    await conv.abort(BACKGROUND_CONTEXT, { background: true }).catch(() => {});
     this.hostDb.archiveSession(convId);
     const remaining = this.hostDb.listSessions(sandboxName);
     const nextActive = remaining[0]?.conversation_id ?? null;
@@ -729,6 +758,7 @@ export class DurableRuntime {
     if (sbx && sbx.active_conversation_id === convId) {
       this.hostDb.setActiveConversation(sandboxName, nextActive);
     }
+    this.broadcastSessions(sandboxName);
     return { ok: true, activeSessionId: nextActive };
   }
 
@@ -902,14 +932,18 @@ export class DurableRuntime {
 
   async abortSession(
     sandboxName: string,
-    convId: number
+    convId: number,
+    opts?: { includeBackground?: boolean }
   ): Promise<{ ok: true; cancelled: boolean; withdrawn: number }> {
     const conv = await this.verifySandboxSession(sandboxName, convId);
     const liveBefore = await this.harness
       .snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT)
       .catch(() => undefined);
     const wasBusy = Boolean(liveBefore?.run);
-    const res = await conv.abort(BACKGROUND_CONTEXT);
+    const res = await conv.abort(
+      BACKGROUND_CONTEXT,
+      opts?.includeBackground ? { background: true } : undefined
+    );
     return {
       ok: true,
       cancelled: wasBusy || res.withdrawn.length > 0,
@@ -1089,7 +1123,7 @@ export class DurableRuntime {
   }
 
   async closeSandbox(sandboxName: string): Promise<void> {
-    // Abort any active sessions for this sandbox before tearing down its pi-env connection
+    // Abort any active foreground and background sessions for this sandbox before tearing down its pi-env connection
     const rows = this.hostDb.listSessions(sandboxName);
     await Promise.allSettled(
       rows.map(async (row) => {
@@ -1097,7 +1131,7 @@ export class DurableRuntime {
           .conversation(row.conversation_id as ConversationId, BACKGROUND_CONTEXT)
           .catch(() => undefined);
         if (conv) {
-          await conv.abort(BACKGROUND_CONTEXT).catch(() => {});
+          await conv.abort(BACKGROUND_CONTEXT, { background: true }).catch(() => {});
         }
       })
     );

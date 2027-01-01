@@ -2,7 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { AgentType, LogEntry, SandboxRecord, SandboxSessionRecord } from "./types.ts";
+import type { AgentType, LogEntry, SandboxRecord, SandboxSessionRecord, SessionKind } from "./types.ts";
 
 export function defaultHostDbPath(): string {
   return process.env.SBX_WEB_HOST_DB || join(homedir(), ".cache", "sbx-web", "host.sqlite");
@@ -34,6 +34,8 @@ interface RawSessionRow {
   conversation_id: number;
   sandbox_name: string;
   title: string;
+  parent_conversation_id: number | null;
+  kind: string | null;
   archived: number;
   created_at: number;
   updated_at: number;
@@ -64,11 +66,19 @@ function hydrateSandbox(row: RawSandboxRow): SandboxRecord {
   };
 }
 
+function normalizeSessionKind(raw: string | null | undefined): SessionKind {
+  if (raw === "subagent" || raw === "worker") return raw;
+  return "user";
+}
+
 function hydrateSession(row: RawSessionRow): SandboxSessionRecord {
   return {
     conversation_id: Number(row.conversation_id),
     sandbox_name: row.sandbox_name,
     title: row.title,
+    parent_conversation_id:
+      typeof row.parent_conversation_id === "number" ? Number(row.parent_conversation_id) : null,
+    kind: normalizeSessionKind(row.kind),
     archived: Number(row.archived),
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
@@ -143,6 +153,8 @@ export class HostDB {
         conversation_id INTEGER PRIMARY KEY,
         sandbox_name TEXT NOT NULL,
         title TEXT NOT NULL,
+        parent_conversation_id INTEGER,
+        kind TEXT NOT NULL DEFAULT 'user',
         archived INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -161,6 +173,17 @@ export class HostDB {
 
       CREATE INDEX IF NOT EXISTS idx_logs_sandbox ON logs(sandbox_name, id DESC);
     `);
+
+    // Additive column migrations for existing host.sqlite files
+    const sessionCols = (
+      this.db.prepare("PRAGMA table_info(sandbox_sessions)").all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    if (!sessionCols.includes("parent_conversation_id")) {
+      this.db.exec("ALTER TABLE sandbox_sessions ADD COLUMN parent_conversation_id INTEGER;");
+    }
+    if (!sessionCols.includes("kind")) {
+      this.db.exec("ALTER TABLE sandbox_sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'user';");
+    }
   }
 
   /**
@@ -405,6 +428,8 @@ export class HostDB {
     conversation_id: number;
     sandbox_name: string;
     title: string;
+    parent_conversation_id?: number | null;
+    kind?: SessionKind;
     archived?: boolean;
   }): SandboxSessionRecord {
     const existing = this.getSession(input.conversation_id);
@@ -413,13 +438,15 @@ export class HostDB {
       this.db
         .prepare(
           `INSERT INTO sandbox_sessions (
-            conversation_id, sandbox_name, title, archived, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?)`
+            conversation_id, sandbox_name, title, parent_conversation_id, kind, archived, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           input.conversation_id,
           input.sandbox_name,
           input.title,
+          input.parent_conversation_id ?? null,
+          input.kind ?? "user",
           input.archived ? 1 : 0,
           now,
           now
@@ -429,12 +456,18 @@ export class HostDB {
         .prepare(
           `UPDATE sandbox_sessions SET
             title = ?,
+            parent_conversation_id = ?,
+            kind = ?,
             archived = ?,
             updated_at = ?
            WHERE conversation_id = ?`
         )
         .run(
           input.title,
+          input.parent_conversation_id !== undefined
+            ? input.parent_conversation_id
+            : existing.parent_conversation_id,
+          input.kind !== undefined ? input.kind : existing.kind,
           input.archived !== undefined ? (input.archived ? 1 : 0) : existing.archived,
           now,
           input.conversation_id

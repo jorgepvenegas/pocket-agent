@@ -232,6 +232,10 @@ export function projectEntries(
         keyPrefix: `e-${entry.id}`,
       });
       const diagnostics = Array.isArray(entry.data?.diagnostics) ? entry.data.diagnostics : undefined;
+      const rawDetails =
+        msg.details && typeof msg.details === "object" && !Array.isArray(msg.details)
+          ? (msg.details as Record<string, unknown>)
+          : undefined;
       const match = toolCallIndex.get(msg.toolCallId);
       if (match) {
         match.tool.output = text;
@@ -239,6 +243,9 @@ export function projectEntries(
         match.tool.slotStatus = "done";
         if (typeof msg.durationMs === "number") {
           match.tool.durationMs = msg.durationMs;
+        }
+        if (rawDetails) {
+          match.tool.details = rawDetails;
         }
         if (images.length > 0) {
           match.tool.images = images;
@@ -411,6 +418,9 @@ export function projectConversationView(
       }
       if (Array.isArray(slot.diagnostics) && slot.diagnostics.length > 0) {
         match.tool.diagnostics = slot.diagnostics;
+      }
+      if (slot.details && typeof slot.details === "object" && !Array.isArray(slot.details)) {
+        match.tool.details = slot.details as Record<string, unknown>;
       }
     }
   }

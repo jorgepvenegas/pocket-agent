@@ -3,11 +3,17 @@ import { join } from "node:path";
 import { defineDoc, defineExtension, section, type Extension } from "@earendil-works/pi-durable";
 import { DEFAULT_KITS_DIR, REPO_ROOT } from "../profiles.ts";
 
+export type SbxSessionKind = "user" | "subagent" | "worker";
+
 export type SbxSessionState = {
   sandboxName: string;
   profile: string | null;
   title: string | null;
   createdAt: number;
+  parentConversationId?: number | null;
+  kind?: SbxSessionKind;
+  workerName?: string | null;
+  depth?: number;
 };
 
 export const SbxSessionDoc = defineDoc<SbxSessionState>({
@@ -21,6 +27,10 @@ export const SbxSessionDoc = defineDoc<SbxSessionState>({
     profile: null,
     title: null,
     createdAt: 0,
+    parentConversationId: null,
+    kind: "user",
+    workerName: null,
+    depth: 0,
   }),
   checkpointWhen: () => true,
 });
