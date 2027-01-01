@@ -69,7 +69,9 @@ function serveStatic(pathname: string): Response | null {
   const ext = fullPath.slice(fullPath.lastIndexOf("."));
   const contentType = MIME_TYPES[ext] || "application/octet-stream";
   const cacheControl =
-    rel === "sw.js" || rel === "index.html" ? "no-cache" : "public, max-age=300";
+    ext === ".svg" || ext === ".png" || ext === ".ico"
+      ? "public, max-age=3600"
+      : "no-cache, no-store, must-revalidate";
   return new Response(Bun.file(fullPath), {
     headers: {
       "Content-Type": contentType,

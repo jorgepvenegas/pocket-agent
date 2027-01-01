@@ -1,5 +1,5 @@
-const CACHE_NAME = "sbx-web-v3";
-const SHELL_ASSETS = ["/", "/app.css", "/app.js", "/manifest.webmanifest", "/icon.svg"];
+const CACHE_NAME = "sbx-web-v4";
+const SHELL_ASSETS = ["/", "/app.css?v=3", "/app.js?v=3", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -26,7 +26,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   event.respondWith(
-    fetch(event.request)
+    fetch(event.request, { cache: "no-store" })
       .then((res) => {
         if (res.ok && url.origin === self.location.origin) {
           const copy = res.clone();

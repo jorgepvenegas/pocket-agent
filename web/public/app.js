@@ -1290,8 +1290,10 @@ function init() {
   });
 
   // Re-sync cleanly when unlocking iPhone or returning to PWA
+  let swReg = null;
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+      swReg?.update().catch(() => {});
       if (state.view === "chat" && state.currentName) {
         loadMessages(state.currentName, false);
         connectSSE(state.currentName);
@@ -1302,7 +1304,21 @@ function init() {
   });
 
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadingForSw = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadController && !reloadingForSw) {
+        reloadingForSw = true;
+        location.reload();
+      }
+    });
+    navigator.serviceWorker
+      .register("/sw.js")
+      .then((reg) => {
+        swReg = reg;
+        reg.update().catch(() => {});
+      })
+      .catch(() => {});
   }
 
   // Deep link via URL hash (#sandbox-name)
