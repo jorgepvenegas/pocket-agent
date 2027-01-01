@@ -346,6 +346,20 @@ function renderMarkdown(raw, opts = {}) {
 
 function summarizeToolArgs(name, args) {
   if (!args || typeof args !== "object") return "";
+  if (name === "subagent") {
+    return args.title || args.task || "";
+  }
+  if (name === "thread") {
+    const parts = [];
+    if (typeof args.action === "string") parts.push(args.action);
+    if (typeof args.name === "string" && args.name) parts.push(args.name);
+    else if (Array.isArray(args.names) && args.names.length) parts.push(args.names.join(", "));
+    else if (typeof args.conversationId === "number") parts.push(`#${args.conversationId}`);
+    if (typeof args.title === "string" && args.title) parts.push(args.title);
+    else if (typeof args.task === "string" && args.task) parts.push(args.task);
+    else if (typeof args.message === "string" && args.message) parts.push(args.message);
+    return parts.join(" · ");
+  }
   if (typeof args.command === "string") return args.command;
   if (typeof args.path === "string") return args.path;
   if (typeof args.query === "string") return args.query;
@@ -1106,14 +1120,29 @@ function renderSessionBar() {
   tabs.innerHTML = state.sessions
     .map((s) => {
       const isActive = s.id === state.sessionId;
+      const isWorker = s.kind === "worker";
+      const isSubagent = s.kind === "subagent";
+      const kindClass = isWorker
+        ? " session-pill-worker"
+        : isSubagent
+          ? " session-pill-subagent"
+          : "";
+      const kindPrefix = isWorker
+        ? `<span class="session-pill-kind" title="Background worker thread">⚡</span>`
+        : isSubagent
+          ? `<span class="session-pill-kind" title="Subagent thread">↳</span>`
+          : "";
+      const tooltip = s.parentConversationId
+        ? `${s.title} (${s.kind || "thread"} ← #${s.parentConversationId})`
+        : s.title;
       return `<button
         type="button"
-        class="session-pill${isActive ? " active" : ""}"
+        class="session-pill${kindClass}${isActive ? " active" : ""}"
         role="tab"
         aria-selected="${isActive ? "true" : "false"}"
         data-session-id="${s.id}"
-        title="${escapeHtml(s.title)}"
-      >${s.busy ? `<span class="session-pill-dot" aria-label="Running"></span>` : ""}<span class="truncate">${escapeHtml(
+        title="${escapeHtml(tooltip)}"
+      >${s.busy ? `<span class="session-pill-dot" aria-label="Running"></span>` : ""}${kindPrefix}<span class="truncate">${escapeHtml(
         s.title
       )}</span></button>`;
     })
@@ -1865,7 +1894,51 @@ function renderMessages(forceScroll = false) {
                 )
                 .join("")}</div>`
             : "";
-          return `<details class="collapsible" data-detail-key="${escapeHtml(key)}"${
+          const threadLinks = [];
+          if (t.details && typeof t.details === "object") {
+            if (typeof t.details.conversationId === "number") {
+              threadLinks.push({
+                conversationId: t.details.conversationId,
+                sandboxName: typeof t.details.sandboxName === "string" && t.details.sandboxName
+                  ? t.details.sandboxName
+                  : state.currentName,
+                label:
+                  t.details.workerName ||
+                  t.details.title ||
+                  `Thread #${t.details.conversationId}`,
+                busy: t.status === "running",
+              });
+            } else if (Array.isArray(t.details.workers)) {
+              for (const w of t.details.workers) {
+                if (w && typeof w.conversationId === "number") {
+                  threadLinks.push({
+                    conversationId: w.conversationId,
+                    sandboxName:
+                      typeof w.sandboxName === "string" && w.sandboxName
+                        ? w.sandboxName
+                        : state.currentName,
+                    label: w.name || w.title || `Thread #${w.conversationId}`,
+                    busy: Boolean(w.busy),
+                  });
+                }
+              }
+            }
+          }
+          const threadBarHtml = threadLinks.length
+            ? `<div class="tool-thread-links">${threadLinks
+                .map(
+                  (lnk) =>
+                    `<button type="button" class="tool-thread-link" data-jump-session="${escapeHtml(
+                      String(lnk.conversationId)
+                    )}" data-jump-sandbox="${escapeHtml(lnk.sandboxName || "")}">${
+                      lnk.busy ? `<span class="session-pill-dot"></span>` : ""
+                    }<span class="truncate">Open ${escapeHtml(lnk.label)} (#${escapeHtml(
+                      String(lnk.conversationId)
+                    )}) →</span></button>`
+                )
+                .join("")}</div>`
+            : "";
+          return `<div class="tool-card"><details class="collapsible" data-detail-key="${escapeHtml(key)}"${
             openDetails.has(key) ? " open" : ""
           }>
             <summary>
@@ -1876,7 +1949,7 @@ function renderMessages(forceScroll = false) {
               <span class="tool-status ${escapeHtml(t.status)}">${escapeHtml(statusLabel)}</span>
             </summary>
             <div class="collapsible-body">${escapeHtml(bodyParts.join("\n\n") || "(no output)")}${diagHtml}${toolImgsHtml}</div>
-          </details>`;
+          </details>${threadBarHtml}</div>`;
         })
         .join("");
 
@@ -1943,6 +2016,21 @@ function renderMessages(forceScroll = false) {
     });
   });
 
+  container.querySelectorAll("[data-jump-session]").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const targetId = Number(btn.getAttribute("data-jump-session"));
+      const targetSandbox = btn.getAttribute("data-jump-sandbox") || state.currentName;
+      if (!Number.isFinite(targetId) || !targetSandbox) return;
+      if (targetSandbox === state.currentName) {
+        void switchSession(targetId);
+      } else {
+        void openSandbox(targetSandbox, targetId);
+      }
+    });
+  });
+
   if (shouldScroll) {
     container.scrollTop = container.scrollHeight;
   }
@@ -1986,6 +2074,20 @@ function connectSSE(name, sessionId = state.sessionId) {
       }
       state.statusMessage = data.statusMessage ?? data.message ?? null;
       renderBanner();
+    } catch {
+      // ignore
+    }
+  });
+
+  es.addEventListener("sessions", (ev) => {
+    if (state.currentName !== name) return;
+    try {
+      const data = JSON.parse(ev.data);
+      if (Array.isArray(data.sessions)) {
+        state.sessions = data.sessions;
+        renderSessionBar();
+        renderChatHeader();
+      }
     } catch {
       // ignore
     }

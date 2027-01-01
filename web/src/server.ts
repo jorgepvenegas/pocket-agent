@@ -764,7 +764,9 @@ export async function createServer(serverOpts?: CreateServerOptions) {
             name,
             querySession ?? (body.sessionId as string | number | undefined)
           );
-          const res = await runtime.abortSession(name, sessionId);
+          const res = await runtime.abortSession(name, sessionId, {
+            includeBackground: body.includeBackground === true,
+          });
           return json({ ...res, sessionId });
         }
 

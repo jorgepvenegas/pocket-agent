@@ -1765,6 +1765,54 @@ button {
   color: var(--text);
 }
 
+.session-pill-worker {
+  border-style: dashed;
+}
+
+.session-pill-subagent {
+  opacity: 0.9;
+}
+
+.session-pill-kind {
+  font-size: 11px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+/* Tool Card Child Thread Links */
+.tool-card {
+  margin-bottom: 6px;
+}
+
+.tool-card > .collapsible {
+  margin-bottom: 0;
+}
+
+.tool-thread-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px 8px 2px;
+}
+
+.tool-thread-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.1);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.tool-thread-link:active {
+  background: rgba(56, 189, 248, 0.22);
+}
+
 .session-pill-dot {
   width: 6px;
   height: 6px;

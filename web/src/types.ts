@@ -29,6 +29,8 @@ export interface ToolDiagnosticItem {
   code?: string;
 }
 
+export type SessionKind = "user" | "subagent" | "worker";
+
 export interface ToolCallItem {
   id: string;
   name: string;
@@ -37,6 +39,7 @@ export interface ToolCallItem {
   status: "running" | "done" | "error";
   slotStatus?: "pending" | "running" | "sleeping" | "waiting" | "done";
   durationMs?: number;
+  details?: Record<string, unknown>;
   images?: ImageAttachment[];
   diagnostics?: ToolDiagnosticItem[];
 }
@@ -77,6 +80,8 @@ export interface SandboxSessionRecord {
   conversation_id: number;
   sandbox_name: string;
   title: string;
+  parent_conversation_id: number | null;
+  kind: SessionKind;
   archived: number;
   created_at: number;
   updated_at: number;
@@ -85,6 +90,8 @@ export interface SandboxSessionRecord {
 export interface SessionSummary {
   id: number;
   title: string;
+  parentConversationId: number | null;
+  kind: SessionKind;
   busy: boolean;
   model: string | null;
   thinkingLevel: string | null;
