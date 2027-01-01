@@ -754,6 +754,41 @@ button {
   color: var(--text);
 }
 
+.unsloth-chip-row {
+  align-items: center;
+  margin-top: 2px;
+}
+
+.chip-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-right: 2px;
+}
+
+.chip-unsloth {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.unsloth-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.55;
+  flex-shrink: 0;
+}
+
+.unsloth-dot.loaded {
+  background: var(--green);
+  opacity: 1;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.7);
+}
+
 .form-error {
   padding: 10px 12px;
   border-radius: 10px;

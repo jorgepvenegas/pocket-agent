@@ -1,4 +1,4 @@
-const CACHE_NAME = "sbx-web-v1";
+const CACHE_NAME = "sbx-web-v2";
 const SHELL_ASSETS = ["/", "/app.css", "/app.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {

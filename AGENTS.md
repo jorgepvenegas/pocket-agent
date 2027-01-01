@@ -19,16 +19,16 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
   * `omp` (`https://omp.sh/install`, `--binary` → `/usr/local/bin/omp`)
   * `agy` (`https://antigravity.google/cli/install.sh` → `/usr/local/bin/agy`)
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)
-* `sbx-rex` — Host lifecycle wrapper (`up`, `open`, `keepalive`, `down`).
+* `sbx-rex` — Host lifecycle wrapper (`up`, `open`, `keepalive`, `down`, `setup-unsloth`, `sync-unsloth`).
 * `sbx-web` — Host wrapper for the mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `install-launchd`).
-* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,sbx,runner}.ts`, `web/src/adapters/{pi,omp,agy}.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db`.
+* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,sbx,runner,unsloth}.ts`, `web/src/adapters/{pi,omp,agy}.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db`.
 * `README.md` — Short operator quick-reference.
 
 ## Host Prerequisites & Current State
 
 * **Buildx:** Local v3 kit builds require a `docker-container` Buildx driver (currently configured as `sbx-builder`, set active). The default `docker` driver fails with `OCI exporter is not supported`.
 * **SSH:** `sbx setup ssh` manages `~/.ssh/config` for `*.sbx` via `sandboxd.sock`.
-* **Secrets:** Only DeepSeek (`DEEPSEEK_API_KEY` custom secret for `api.deepseek.com`, bound to `Authorization` header) is configured in `sbx secret` for now. Never hardcode or copy raw secrets into the repo or sandbox filesystem—always use `sbx secret`.
+* **Secrets:** DeepSeek (`DEEPSEEK_API_KEY` for `api.deepseek.com`) and local Unsloth Studio (`UNSLOTH_API_KEY` for `host.docker.internal, localhost`, with `sbx settings set secret.allowPlaintextHTTP localhost`) are configured in `sbx secret`. Never hardcode or copy raw secrets into the repo or sandbox filesystem—always use `sbx secret` (and host-only `~/.cache/sbx-rex/unsloth.key` for host-side `sbx-web` / `sbx-rex` Unsloth API calls).
 * **Rex Tailscale:** The Mac's Rex server already runs built-in Tailscale (`https://pro-rex.tail76a656.ts.net`); the standalone macOS Tailscale app does not need to be running on the host.
 
 ## Known Gotchas (Already Solved — Don't Regress)
@@ -41,6 +41,7 @@ Run unattended autonomous coding agents (**`agy`**, **`omp`**, **`pi`**) inside 
 6. **Rex CLI syntax:** Use `rex version` (not `--version`), `rex hosts remove` (not `rm`), and `jq '.sessions[0]'` for `rex ls --json` (returns an object, not a bare array).
 7. **Non-interactive CLI checks:** Commands like `omp --list-models` may hang/open TUI without stdin; always guard smoke tests with `timeout` and `< /dev/null`.
 8. **`agy` print flag syntax:** `agy -p` consumes the next token as its prompt value (`-p="$PROMPT"`), so flags like `--dangerously-skip-permissions` and `--output-format stream-json` must come before `-p="$PROMPT"`.
+9. **Local Unsloth Studio (`http://host.docker.internal:8888`) & `sbx secret`:** By default `sbx` only injects custom secrets over HTTPS (`secret.allowPlaintextHTTP=none`). Keep `sbx settings set secret.allowPlaintextHTTP localhost` enabled so `UNSLOTH_API_KEY` is injected on `http://host.docker.internal:8888`. Also note `pi` uses `"apiKey": "$UNSLOTH_API_KEY"` in `~/.pi/agent/models.json`, while `omp` uses plain `apiKey: UNSLOTH_API_KEY` (no `$`) in `~/.omp/agent/models.yml`.
 
 ## Common Verification Commands
 

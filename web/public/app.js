@@ -4,10 +4,12 @@ const state = {
   view: "home", // "home" | "chat"
   sandboxes: [],
   repos: [],
+  unslothModels: [],
   currentName: null,
   currentSandbox: null,
   messages: [],
   busy: false,
+  statusMessage: null,
   sse: null,
   logs: [],
   homeTimer: null,
@@ -276,6 +278,8 @@ async function openNewSandboxModal() {
   $("new-name").value = "";
   $("modal-new").classList.remove("hidden");
 
+  void loadUnslothModels();
+
   const select = $("new-repo");
   select.innerHTML = `<option value="">Loading ~/code…</option>`;
   try {
@@ -294,6 +298,51 @@ async function openNewSandboxModal() {
     select.innerHTML = `<option value="">No repo (empty workspace)</option>`;
   }
   updateNewModeVisibility();
+}
+
+async function loadUnslothModels() {
+  try {
+    const data = await api("/api/unsloth/models");
+    state.unslothModels = data.available && Array.isArray(data.models) ? data.models : [];
+  } catch {
+    state.unslothModels = [];
+  }
+  renderUnslothChips("new-unsloth-chips", "new-model", state.newForm.agent);
+  renderUnslothChips("menu-unsloth-chips", "menu-model", state.menuAgent);
+}
+
+function renderUnslothChips(containerId, targetInputId, agent) {
+  const el = $(containerId);
+  if (!el) return;
+  const supportsUnsloth = agent === "pi" || agent === "omp";
+  if (!supportsUnsloth || !state.unslothModels.length) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+
+  el.classList.remove("hidden");
+  el.innerHTML = [
+    `<span class="chip-group-label">Unsloth</span>`,
+    ...state.unslothModels.map((m) => {
+      const dotClass = m.loaded ? "unsloth-dot loaded" : "unsloth-dot";
+      const title = m.loaded
+        ? `${m.id} (loaded)`
+        : `${m.id} (auto-loads on first prompt)`;
+      return `<button type="button" class="chip chip-unsloth" title="${escapeHtml(
+        title
+      )}" data-unsloth-target="${escapeHtml(targetInputId)}" data-unsloth-val="${escapeHtml(
+        m.spec
+      )}"><span class="${dotClass}"></span>${escapeHtml(m.displayName)}</button>`;
+    }),
+  ].join("");
+
+  el.querySelectorAll("[data-unsloth-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = $(btn.getAttribute("data-unsloth-target"));
+      if (target) target.value = btn.getAttribute("data-unsloth-val") || "";
+    });
+  });
 }
 
 function updateNewModeVisibility() {
@@ -348,6 +397,7 @@ async function loadMessages(name, scrollBottom = false) {
     state.currentSandbox = data.sandbox;
     state.messages = data.messages || [];
     state.busy = Boolean(data.busy);
+    state.statusMessage = data.statusMessage || null;
     renderChatHeader();
     renderMessages(scrollBottom);
     renderComposerState();
@@ -373,6 +423,14 @@ function renderComposerState() {
   $("btn-stop").classList.toggle("hidden", !state.busy);
   $("chat-input").disabled = state.busy;
   $("chat-status-dot").className = `status-dot ${state.busy ? "busy" : "running"}`;
+  const banner = $("chat-banner");
+  if (state.statusMessage) {
+    banner.textContent = state.statusMessage;
+    banner.classList.remove("hidden");
+  } else {
+    banner.textContent = "";
+    banner.classList.add("hidden");
+  }
 }
 
 function isNearBottom(el) {
@@ -507,10 +565,17 @@ function connectSSE(name) {
   es.addEventListener("snapshot", (ev) => {
     const data = JSON.parse(ev.data);
     state.busy = Boolean(data.busy);
+    state.statusMessage = data.statusMessage || null;
     if (data.message) {
       findOrAddMessage(data.message);
       renderMessages(false);
     }
+    renderComposerState();
+  });
+
+  es.addEventListener("status", (ev) => {
+    const data = JSON.parse(ev.data);
+    state.statusMessage = data.message || null;
     renderComposerState();
   });
 
@@ -558,6 +623,7 @@ function connectSSE(name) {
   es.addEventListener("run_end", (ev) => {
     const data = JSON.parse(ev.data);
     state.busy = false;
+    state.statusMessage = null;
     if (data.message) {
       findOrAddMessage(data.message);
     }
@@ -813,6 +879,7 @@ function openMenuModal() {
     b.classList.toggle("active", b.getAttribute("data-agent") === state.menuAgent);
   });
   $("modal-menu").classList.remove("hidden");
+  void loadUnslothModels();
 }
 
 async function saveSandboxSettings() {
@@ -914,6 +981,7 @@ function init() {
         b.classList.toggle("active", b === btn)
       );
       syncNewModelPlaceholder();
+      renderUnslothChips("new-unsloth-chips", "new-model", state.newForm.agent);
     });
   });
 
@@ -923,6 +991,7 @@ function init() {
       document.querySelectorAll("#menu-agent-seg .seg-btn").forEach((b) =>
         b.classList.toggle("active", b === btn)
       );
+      renderUnslothChips("menu-unsloth-chips", "menu-model", state.menuAgent);
     });
   });
 

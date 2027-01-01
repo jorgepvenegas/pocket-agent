@@ -16,6 +16,7 @@ import {
   runSandboxShell,
 } from "./sbx.ts";
 import type { AgentType, SandboxSummary } from "./types.ts";
+import { listUnslothModels } from "./unsloth.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dir, "../public");
 const PORT = Number(process.env.PORT || process.env.SBX_WEB_PORT || 4321);
@@ -180,6 +181,12 @@ export function createServer(dbPath?: string) {
         return json({ repos });
       }
 
+      // List local Unsloth Studio models (host loopback)
+      if (pathname === "/api/unsloth/models" && method === "GET") {
+        const result = await listUnslothModels();
+        return json(result);
+      }
+
       // List sandboxes
       if (pathname === "/api/sandboxes" && method === "GET") {
         const sandboxes = await buildSandboxList();
@@ -291,6 +298,7 @@ export function createServer(dbPath?: string) {
             sandbox: record,
             busy: Boolean(active),
             activeRunId: active?.runId ?? null,
+            statusMessage: active?.statusMessage ?? null,
             messages: mergedMessages,
           });
         }
@@ -357,6 +365,7 @@ export function createServer(dbPath?: string) {
               send("snapshot", {
                 busy: Boolean(active),
                 activeRunId: active?.runId ?? null,
+                statusMessage: active?.statusMessage ?? null,
                 message: active?.message ?? null,
               });
 

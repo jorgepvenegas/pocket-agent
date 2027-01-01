@@ -8,6 +8,15 @@ import { shellQuote, type NormalizedEvent } from "../src/adapters/types.ts";
 import { StateDB } from "../src/db.ts";
 import { assertValidSandboxName, generateSandboxName } from "../src/sbx.ts";
 import { createServer } from "../src/server.ts";
+import {
+  buildOmpModelsConfig,
+  buildPiModelsConfig,
+  ensureUnslothModelLoaded,
+  extractUnslothModelId,
+  formatUnslothSpec,
+  isUnslothModel,
+  listUnslothModels,
+} from "../src/unsloth.ts";
 
 const FIXTURES_DIR = join(import.meta.dir, "fixtures");
 
@@ -231,5 +240,132 @@ describe("StateDB & helpers", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe("Unsloth integration", () => {
+  test("model spec parsing and formatting helpers", () => {
+    expect(isUnslothModel("unsloth/unsloth/Qwen4-35B-A3B-MLX-4bit")).toBe(true);
+    expect(isUnslothModel("deepseek/deepseek-flash")).toBe(false);
+    expect(isUnslothModel(null)).toBe(false);
+
+    expect(extractUnslothModelId("unsloth/unsloth/Qwen4-35B-A3B-MLX-4bit")).toBe(
+      "unsloth/Qwen4-35B-A3B-MLX-4bit"
+    );
+    expect(formatUnslothSpec("unsloth/gemma-4-E4B-it-UD-MLX-4bit")).toBe(
+      "unsloth/unsloth/gemma-4-E4B-it-UD-MLX-4bit"
+    );
+  });
+
+  test("buildPiModelsConfig preserves existing providers and writes $UNSLOTH_API_KEY", () => {
+    const existing = JSON.stringify({
+      providers: {
+        lmstudio: { baseUrl: "http://localhost:1234/v1", api: "openai-completions", models: [] },
+      },
+    });
+    const out = buildPiModelsConfig(existing, [
+      { id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit", displayName: "gemma-4-E4B-it-UD-MLX-4bit" },
+    ]);
+    const parsed = JSON.parse(out);
+    expect(parsed.providers.lmstudio.baseUrl).toBe("http://localhost:1234/v1");
+    expect(parsed.providers.unsloth).toMatchObject({
+      baseUrl: "http://host.docker.internal:8888/v1",
+      api: "openai-completions",
+      apiKey: "$UNSLOTH_API_KEY",
+    });
+    expect(parsed.providers.unsloth.models[0].id).toBe("unsloth/gemma-4-E4B-it-UD-MLX-4bit");
+  });
+
+  test("buildOmpModelsConfig preserves existing providers and replaces existing unsloth block", () => {
+    const existing = [
+      "providers:",
+      "  lm-studio:",
+      "    baseUrl: http://127.0.0.1:1234/v1",
+      "    api: openai-completions",
+      "  unsloth:",
+      "    baseUrl: http://old/v1",
+      "    api: openai-completions",
+      "",
+    ].join("\n");
+
+    const out = buildOmpModelsConfig(existing, [
+      { id: "unsloth/Qwen4-35B-A3B-MLX-4bit", displayName: "Qwen4-35B-A3B-MLX-4bit" },
+    ]);
+    expect(out).toContain("lm-studio:");
+    expect(out).not.toContain("http://old/v1");
+    expect(out).toContain('baseUrl: "http://host.docker.internal:8888/v1"');
+    expect(out).toContain("apiKey: UNSLOTH_API_KEY");
+    expect(out).toContain("authHeader: true");
+    expect(out).toContain('id: "unsloth/Qwen4-35B-A3B-MLX-4bit"');
+  });
+
+  test("listUnslothModels and ensureUnslothModelLoaded auto-load unloaded models", async () => {
+    let loaded = false;
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+
+    const fakeFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method || "GET";
+      calls.push({ url, method, body: typeof init?.body === "string" ? init.body : undefined });
+
+      if (url.endsWith("/v1/models")) {
+        return new Response(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "unsloth/gemma-4-E4B-it-UD-MLX-4bit",
+                display_name: "gemma-4-E4B-it-UD-MLX-4bit",
+                loaded,
+                status: { value: loaded ? "loaded" : "unloaded" },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+
+      if (url.endsWith("/api/inference/load") && method === "POST") {
+        loaded = true;
+        // Simulate Unsloth's whitespace-padded streaming keepalive before final JSON
+        return new Response("     \n" + JSON.stringify({ status: "loaded" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const initial = await listUnslothModels({
+      hostBaseUrl: "http://127.0.0.1:8888",
+      fetchImpl: fakeFetch,
+      token: "sk-test",
+    });
+    expect(initial.available).toBe(true);
+    expect(initial.models).toHaveLength(1);
+    expect(initial.models[0].loaded).toBe(false);
+
+    const statuses: string[] = [];
+    const first = await ensureUnslothModelLoaded("unsloth/gemma-4-E4B-it-UD-MLX-4bit", {
+      hostBaseUrl: "http://127.0.0.1:8888",
+      fetchImpl: fakeFetch,
+      token: "sk-test",
+      onStatus: (m) => statuses.push(m),
+    });
+    expect(first.alreadyLoaded).toBe(false);
+    expect(first.models[0].loaded).toBe(true);
+    expect(statuses[0]).toContain("Loading gemma-4-E4B-it-UD-MLX-4bit");
+    expect(calls.some((c) => c.url.endsWith("/api/inference/load"))).toBe(true);
+
+    // Second call skips /api/inference/load because model is already loaded
+    const loadCallsBefore = calls.filter((c) => c.url.endsWith("/api/inference/load")).length;
+    const second = await ensureUnslothModelLoaded("unsloth/gemma-4-E4B-it-UD-MLX-4bit", {
+      hostBaseUrl: "http://127.0.0.1:8888",
+      fetchImpl: fakeFetch,
+      token: "sk-test",
+    });
+    expect(second.alreadyLoaded).toBe(true);
+    expect(calls.filter((c) => c.url.endsWith("/api/inference/load")).length).toBe(loadCallsBefore);
   });
 });

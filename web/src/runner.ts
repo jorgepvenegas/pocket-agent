@@ -2,6 +2,12 @@ import { getAdapter, type NormalizedEvent } from "./adapters/index.ts";
 import type { StateDB } from "./db.ts";
 import { cancelRemoteRun, sshBaseArgs } from "./sbx.ts";
 import type { AgentType, LogEntry, MessageRecord, ToolCallItem } from "./types.ts";
+import {
+  ensureUnslothModelLoaded,
+  extractUnslothModelId,
+  isUnslothModel,
+  syncUnslothToSandbox,
+} from "./unsloth.ts";
 
 export interface StreamEvent {
   event: string;
@@ -15,8 +21,12 @@ interface ActiveRun {
   sandboxName: string;
   agent: AgentType;
   model: string | null;
+  prompt: string;
+  remoteScript: string;
   assistantMessageId: number;
-  proc: ReturnType<typeof Bun.spawn>;
+  proc: ReturnType<typeof Bun.spawn> | null;
+  abortController: AbortController;
+  statusMessage: string | null;
   cancelled: boolean;
   content: string;
   thinking: string;
@@ -37,6 +47,7 @@ export class TurnRunner {
     runId: string;
     agent: AgentType;
     model: string | null;
+    statusMessage: string | null;
     message: MessageRecord | null;
   } | null {
     const active = this.activeRuns.get(sandboxName);
@@ -54,6 +65,7 @@ export class TurnRunner {
       runId: active.runId,
       agent: active.agent,
       model: active.model,
+      statusMessage: active.statusMessage,
       message,
     };
   }
@@ -172,27 +184,17 @@ export class TurnRunner {
       assistant_message_id: assistantMessage.id,
     });
 
-    const proc = Bun.spawn(
-      [...sshBaseArgs(opts.sandboxName), "bash", "-lc", spec.remoteScript],
-      {
-        stdin: "pipe",
-        stdout: "pipe",
-        stderr: "pipe",
-      }
-    );
-
-    if (proc.stdin) {
-      proc.stdin.write(opts.prompt);
-      proc.stdin.end();
-    }
-
     const active: ActiveRun = {
       runId,
       sandboxName: opts.sandboxName,
       agent,
       model,
+      prompt: opts.prompt,
+      remoteScript: spec.remoteScript,
       assistantMessageId: assistantMessage.id,
-      proc,
+      proc: null,
+      abortController: new AbortController(),
+      statusMessage: null,
       cancelled: false,
       content: "",
       thinking: "",
@@ -212,32 +214,43 @@ export class TurnRunner {
       assistantMessage,
     });
 
-    // Run stream consumption detached from the HTTP request lifecycle
+    // Run autoload + stream consumption detached from the HTTP request lifecycle
     void this.consumeRun(active, adapter.createParser());
 
     return { runId, userMessage, assistantMessage };
+  }
+
+  private setRunStatus(active: ActiveRun, message: string | null): void {
+    active.statusMessage = message;
+    this.publish(active.sandboxName, "status", {
+      runId: active.runId,
+      message,
+    });
   }
 
   async cancelTurn(sandboxName: string): Promise<boolean> {
     const active = this.activeRuns.get(sandboxName);
     if (!active) return false;
     active.cancelled = true;
+    active.abortController.abort();
     this.log(sandboxName, "system", `Cancelling turn ${active.runId.slice(0, 8)}...`, active.runId);
 
-    // Send SIGINT to remote agent process via PID file, then kill local ssh
-    await cancelRemoteRun(sandboxName, active.runId);
-    try {
-      active.proc.kill("SIGINT");
-    } catch {
-      // ignore
-    }
-    setTimeout(() => {
+    if (active.proc) {
+      // Send SIGINT to remote agent process via PID file, then kill local ssh
+      await cancelRemoteRun(sandboxName, active.runId);
       try {
-        active.proc.kill("SIGTERM");
+        active.proc.kill("SIGINT");
       } catch {
         // ignore
       }
-    }, 800);
+      setTimeout(() => {
+        try {
+          active.proc?.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+      }, 800);
+    }
     return true;
   }
 
@@ -397,21 +410,71 @@ export class TurnRunner {
     };
 
     try {
+      if (
+        (active.agent === "pi" || active.agent === "omp") &&
+        isUnslothModel(active.model)
+      ) {
+        const unslothModelId = extractUnslothModelId(active.model!);
+        const { alreadyLoaded, models } = await ensureUnslothModelLoaded(unslothModelId, {
+          signal: active.abortController.signal,
+          onStatus: (msg) => {
+            this.setRunStatus(active, msg);
+            this.log(active.sandboxName, "system", msg, active.runId);
+          },
+        });
+        if (active.cancelled) {
+          throw new Error("Turn stopped by user");
+        }
+        if (!alreadyLoaded) {
+          this.log(
+            active.sandboxName,
+            "system",
+            `Loaded Unsloth model ${unslothModelId}`,
+            active.runId
+          );
+        }
+        // Ensure sandbox pi/omp configs and UNSLOTH_API_KEY placeholder are in sync
+        const syncModels = models.some((m) => m.id === unslothModelId)
+          ? models
+          : [...models, { id: unslothModelId, displayName: unslothModelId.split("/").pop() || unslothModelId }];
+        await syncUnslothToSandbox(active.sandboxName, syncModels);
+        this.setRunStatus(active, null);
+      }
+
+      if (active.cancelled) {
+        throw new Error("Turn stopped by user");
+      }
+
+      const proc = Bun.spawn(
+        [...sshBaseArgs(active.sandboxName), "bash", "-lc", active.remoteScript],
+        {
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+        }
+      );
+      active.proc = proc;
+
+      if (proc.stdin) {
+        proc.stdin.write(active.prompt);
+        proc.stdin.end();
+      }
+
       await Promise.all([
-        readStreamLines(active.proc.stdout as ReadableStream<Uint8Array>, (line) => {
+        readStreamLines(proc.stdout as ReadableStream<Uint8Array>, (line) => {
           this.log(active.sandboxName, "stdout", line, active.runId);
           for (const evt of parser.parseLine(line)) {
             applyEvent(evt);
           }
         }),
-        readStreamLines(active.proc.stderr as ReadableStream<Uint8Array>, (line) => {
+        readStreamLines(proc.stderr as ReadableStream<Uint8Array>, (line) => {
           this.log(active.sandboxName, "stderr", line, active.runId);
           stderrTail.push(line);
           if (stderrTail.length > 20) stderrTail.shift();
         }),
       ]);
 
-      const exitCode = await active.proc.exited;
+      const exitCode = await proc.exited;
 
       if (flushTimer) {
         clearTimeout(flushTimer);
@@ -473,25 +536,33 @@ export class TurnRunner {
         message: finalMessage,
       });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = active.cancelled
+        ? "Turn stopped by user"
+        : err instanceof Error
+          ? err.message
+          : String(err);
+      const finalStatus = active.cancelled ? "cancelled" : "error";
+      this.setRunStatus(active, null);
       this.db.updateMessage(active.assistantMessageId, {
         content: active.content,
         thinking: active.thinking,
         tool_calls: active.toolCalls,
-        status: "error",
+        status: finalStatus,
         error: msg,
       });
       this.db.finishRun(active.runId, {
-        status: "error",
+        status: finalStatus,
         error: msg,
       });
+      this.log(active.sandboxName, "system", `Turn ${active.runId.slice(0, 8)} ${finalStatus}: ${msg}`, active.runId);
       this.publish(active.sandboxName, "run_end", {
         runId: active.runId,
-        status: "error",
+        status: finalStatus,
         error: msg,
         message: this.db.getMessage(active.assistantMessageId),
       });
     } finally {
+      this.setRunStatus(active, null);
       this.activeRuns.delete(active.sandboxName);
     }
   }

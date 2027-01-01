@@ -4,6 +4,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KIT_DIR="$SCRIPT_DIR/agents"
 PID_DIR="${HOME}/.cache/sbx-rex"
+UNSLOTH_HOST_URL="${SBX_UNSLOTH_HOST_URL:-http://127.0.0.1:8888}"
+UNSLOTH_SANDBOX_URL="${SBX_UNSLOTH_SANDBOX_URL:-http://host.docker.internal:8888}"
+UNSLOTH_KEY_FILE="${PID_DIR}/unsloth.key"
 mkdir -p "$PID_DIR"
 
 usage() {
@@ -13,12 +16,16 @@ Usage:
   ./sbx-rex open <name> [cmd...]
   ./sbx-rex keepalive <name>
   ./sbx-rex down <name>
+  ./sbx-rex setup-unsloth
+  ./sbx-rex sync-unsloth <name>
 
 Commands:
-  up         Create sandbox, sync sbx proxy/secret env, register ssh://<name>.sbx in Rex, and keep VM + Mac awake
-  open       Open a Rex session on this Mac attached to the sandbox (visible from iOS/remote via Tailscale)
-  keepalive  Keep an existing sandbox (and Mac on AC power) awake for unattended agent runs
-  down       Stop keepalive, remove sandbox, and remove host from rex hosts
+  up             Create sandbox, sync sbx proxy/secret env + Unsloth models, register ssh://<name>.sbx in Rex, and keep VM + Mac awake
+  open           Open a Rex session on this Mac attached to the sandbox (visible from iOS/remote via Tailscale)
+  keepalive      Keep an existing sandbox (and Mac on AC power) awake for unattended agent runs
+  down           Stop keepalive, remove sandbox, and remove host from rex hosts
+  setup-unsloth  Configure host-side Unsloth Studio API key in sbx secret + allow loopback secret injection
+  sync-unsloth   Sync UNSLOTH_API_KEY placeholder and local Unsloth models into pi/omp configs inside an existing sandbox
 EOF
   exit 1
 }
@@ -43,8 +50,13 @@ start_keepalive() {
 
 sync_env() {
   local name="$1"
-  sbx exec --no-progress "$name" python3 - <<'PY'
-import os, shlex
+  local unsloth_placeholder=""
+  unsloth_placeholder="$(sbx secret ls 2>/dev/null | awk '{ for (i=1; i<NF; i++) if ($i == "UNSLOTH_API_KEY") { print $(i+1); exit } }' || true)"
+
+  sbx exec --no-progress "$name" python3 - "$unsloth_placeholder" <<'PY'
+import os, shlex, sys
+
+fallback_unsloth = sys.argv[1] if len(sys.argv) > 1 else ""
 
 exact = {
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
@@ -58,13 +70,264 @@ exact = {
 prefixes = ("SANDBOX_",)
 suffixes = ("_API_KEY", "_TOKEN")
 
-lines = []
+env_map = {}
 for k in sorted(os.environ):
     if k in exact or k.startswith(prefixes) or k.endswith(suffixes):
-        lines.append(f"export {k}={shlex.quote(os.environ[k])}")
+        env_map[k] = os.environ[k]
 
+if fallback_unsloth and "UNSLOTH_API_KEY" not in env_map:
+    env_map["UNSLOTH_API_KEY"] = fallback_unsloth
+
+lines = [f"export {k}={shlex.quote(env_map[k])}" for k in sorted(env_map)]
 with open("/etc/sandbox-persistent.sh", "w") as f:
     f.write("\n".join(lines) + "\n")
+PY
+}
+
+setup_unsloth() {
+  sbx settings set secret.allowPlaintextHTTP localhost >/dev/null
+
+  local py_bin="${HOME}/.unsloth/studio/unsloth_studio/bin/python"
+  if [[ ! -x "$py_bin" ]]; then
+    py_bin="python3"
+  fi
+
+  "$py_bin" - "$UNSLOTH_HOST_URL" "$UNSLOTH_KEY_FILE" <<'PY'
+import json, os, stat, subprocess, sys, urllib.error, urllib.request
+
+base = sys.argv[1].rstrip("/")
+key_file = sys.argv[2]
+
+def key_works(k: str) -> bool:
+    if not k:
+        return False
+    req = urllib.request.Request(
+        f"{base}/v1/models",
+        headers={"Authorization": f"Bearer {k}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+key = os.environ.get("UNSLOTH_API_KEY", "").strip()
+if not key_works(key) and os.path.exists(key_file):
+    try:
+        cached = open(key_file, "r", encoding="utf-8").read().strip()
+        if key_works(cached):
+            key = cached
+    except OSError:
+        pass
+
+if not key_works(key):
+    try:
+        from unsloth_cli.commands.start import _studio_token
+        tok = _studio_token()
+    except Exception as exc:
+        print(f"Error: Unsloth Studio not reachable or token unavailable ({exc})", file=sys.stderr)
+        sys.exit(1)
+    if not tok:
+        print("Error: Could not obtain Unsloth Studio admin token. Is Unsloth Studio running?", file=sys.stderr)
+        sys.exit(1)
+    req = urllib.request.Request(
+        f"{base}/api/auth/api-keys",
+        data=json.dumps({"name": "Docker Sandboxes (sbx)"}).encode(),
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10) as r:
+        key = json.loads(r.read().decode())["key"]
+
+os.makedirs(os.path.dirname(key_file), exist_ok=True)
+fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    f.write(key + "\n")
+os.chmod(key_file, stat.S_IRUSR | stat.S_IWUSR)
+
+proc = subprocess.run(
+    [
+        "sbx", "secret", "set-custom",
+        "--host", "host.docker.internal",
+        "--host", "localhost",
+        "--env", "UNSLOTH_API_KEY",
+        "--header", "Authorization",
+        "--value-stdin",
+    ],
+    input=key.encode(),
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+if proc.returncode != 0:
+    print(proc.stderr.decode() or proc.stdout.decode(), file=sys.stderr)
+    sys.exit(proc.returncode)
+print("Configured Unsloth Studio host secret (UNSLOTH_API_KEY) and loopback HTTP injection.")
+PY
+}
+
+sync_unsloth() {
+  local name="$1"
+  local models_json=""
+  local py_bin="${HOME}/.unsloth/studio/unsloth_studio/bin/python"
+  if [[ ! -x "$py_bin" ]]; then
+    py_bin="python3"
+  fi
+
+  models_json="$("$py_bin" - "$UNSLOTH_HOST_URL" "$UNSLOTH_KEY_FILE" <<'PY' 2>/dev/null || true
+import json, os, sys, urllib.request
+
+base = sys.argv[1].rstrip("/")
+key_file = sys.argv[2]
+
+def fetch(tok: str):
+    req = urllib.request.Request(
+        f"{base}/v1/models",
+        headers={"Authorization": f"Bearer {tok}"},
+    )
+    with urllib.request.urlopen(req, timeout=3) as r:
+        return json.loads(r.read().decode()).get("data", [])
+
+candidates = []
+env_k = os.environ.get("UNSLOTH_API_KEY", "").strip()
+if env_k:
+    candidates.append(env_k)
+if os.path.exists(key_file):
+    try:
+        candidates.append(open(key_file, "r", encoding="utf-8").read().strip())
+    except OSError:
+        pass
+try:
+    from unsloth_cli.commands.start import _studio_token
+    t = _studio_token()
+    if t:
+        candidates.append(t)
+except Exception:
+    pass
+
+for tok in candidates:
+    if not tok:
+        continue
+    try:
+        data = fetch(tok)
+        out = []
+        for m in data:
+            mid = m.get("id")
+            if not mid:
+                continue
+            out.append({
+                "id": mid,
+                "name": m.get("display_name") or mid.split("/")[-1],
+            })
+        print(json.dumps(out))
+        sys.exit(0)
+    except Exception:
+        continue
+PY
+)"
+
+  if [[ -z "$models_json" || "$models_json" == "[]" ]]; then
+    return 0
+  fi
+
+  sbx exec --no-progress "$name" python3 - "$UNSLOTH_SANDBOX_URL" "$models_json" <<'PY'
+import json, os, re, sys
+
+sandbox_base = sys.argv[1].rstrip("/")
+models = json.loads(sys.argv[2])
+if not models:
+    sys.exit(0)
+
+base_v1 = f"{sandbox_base}/v1"
+
+# 1. Merge into ~/.pi/agent/models.json
+pi_path = os.path.expanduser("~/.pi/agent/models.json")
+os.makedirs(os.path.dirname(pi_path), exist_ok=True)
+pi_cfg = {}
+if os.path.exists(pi_path):
+    try:
+        pi_cfg = json.load(open(pi_path, "r", encoding="utf-8"))
+        if not isinstance(pi_cfg, dict):
+            pi_cfg = {}
+    except Exception:
+        pi_cfg = {}
+
+pi_cfg.setdefault("$schema", "https://pi.dev/schemas/models.schema.json")
+providers = pi_cfg.setdefault("providers", {})
+if not isinstance(providers, dict):
+    providers = {}
+    pi_cfg["providers"] = providers
+
+providers["unsloth"] = {
+    "name": "Unsloth Studio",
+    "baseUrl": base_v1,
+    "api": "openai-completions",
+    "apiKey": "$UNSLOTH_API_KEY",
+    "models": [
+        {
+            "id": m["id"],
+            "name": m["name"],
+            "reasoning": True,
+            "contextWindow": 131072,
+            "maxTokens": 32768,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
+        }
+        for m in models
+    ],
+}
+with open(pi_path, "w", encoding="utf-8") as f:
+    json.dump(pi_cfg, f, indent=2)
+    f.write("\n")
+
+# 2. Merge into ~/.omp/agent/models.yml
+omp_path = os.path.expanduser("~/.omp/agent/models.yml")
+os.makedirs(os.path.dirname(omp_path), exist_ok=True)
+
+def yaml_q(val: str) -> str:
+    return json.dumps(val)
+
+block_lines = [
+    "  unsloth:",
+    f"    baseUrl: {yaml_q(base_v1)}",
+    "    api: openai-completions",
+    "    apiKey: UNSLOTH_API_KEY",
+    "    authHeader: true",
+    "    models:",
+]
+for m in models:
+    block_lines.extend([
+        f"      - id: {yaml_q(m['id'])}",
+        f"        name: {yaml_q(m['name'])}",
+        "        reasoning: true",
+        "        contextWindow: 131072",
+        "        maxTokens: 32768",
+        "        cost:",
+        "          input: 0",
+        "          output: 0",
+        "          cacheRead: 0",
+        "          cacheWrite: 0",
+    ])
+unsloth_block = "\n".join(block_lines) + "\n"
+
+existing = ""
+if os.path.exists(omp_path):
+    existing = open(omp_path, "r", encoding="utf-8").read()
+
+if not existing.strip():
+    new_yaml = "providers:\n" + unsloth_block
+elif re.search(r"(?m)^providers:\s*$", existing):
+    # Replace existing '  unsloth:' block under providers, or append under providers
+    pattern = re.compile(r"(?m)^  unsloth:\n(?:(?:    .*|[ \t]*)\n)*")
+    if pattern.search(existing):
+        new_yaml = pattern.sub(unsloth_block, existing, count=1)
+    else:
+        sep = "" if existing.endswith("\n") else "\n"
+        new_yaml = existing + sep + unsloth_block
+else:
+    sep = "" if existing.endswith("\n") else "\n"
+    new_yaml = existing + sep + "providers:\n" + unsloth_block
+
+with open(omp_path, "w", encoding="utf-8") as f:
+    f.write(new_yaml)
 PY
 }
 
@@ -99,6 +362,7 @@ case "$cmd" in
 
     sbx create "${create_args[@]}"
     sync_env "$name"
+    sync_unsloth "$name" || true
 
     if [[ "$keepalive" == "1" ]]; then
       start_keepalive "$name"
@@ -141,6 +405,18 @@ case "$cmd" in
     stop_keepalive "$name"
     sbx rm --force "$name" || true
     rex hosts remove "$name" || true
+    ;;
+
+  setup-unsloth)
+    setup_unsloth
+    ;;
+
+  sync-unsloth)
+    name="${1:-}"
+    [[ -n "$name" ]] || usage
+    sync_env "$name"
+    sync_unsloth "$name"
+    echo "Synced Unsloth env and pi/omp model configs for $name"
     ;;
 
   *)
