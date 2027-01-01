@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
   AgentType,
+  ContextUsage,
   ImageAttachment,
   LogEntry,
   MessageRecord,
@@ -16,6 +17,49 @@ import type {
 
 export function defaultDbPath(): string {
   return process.env.SBX_WEB_DB || join(homedir(), ".cache", "sbx-web", "state.db");
+}
+
+interface RawSandboxRow {
+  name: string;
+  profile: string | null;
+  repo_path: string | null;
+  repo_name: string | null;
+  clone_mode: number;
+  agent: AgentType;
+  model: string | null;
+  working_dir: string | null;
+  pi_session_id: string | null;
+  context_usage_json?: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function hydrateSandbox(row: RawSandboxRow): SandboxRecord {
+  let contextUsage: ContextUsage | null = null;
+  if (row.context_usage_json) {
+    try {
+      const parsed = JSON.parse(row.context_usage_json);
+      if (parsed && typeof parsed === "object" && typeof parsed.usedTokens === "number") {
+        contextUsage = parsed as ContextUsage;
+      }
+    } catch {
+      contextUsage = null;
+    }
+  }
+  return {
+    name: row.name,
+    profile: row.profile,
+    repo_path: row.repo_path,
+    repo_name: row.repo_name,
+    clone_mode: row.clone_mode,
+    agent: row.agent,
+    model: row.model,
+    working_dir: row.working_dir,
+    pi_session_id: row.pi_session_id,
+    context_usage: contextUsage,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
 }
 
 interface RawMessageRow {
@@ -96,6 +140,7 @@ export class StateDB {
         model TEXT,
         working_dir TEXT,
         pi_session_id TEXT,
+        context_usage_json TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
       );
@@ -154,6 +199,9 @@ export class StateDB {
     if (!sbxCols.includes("profile")) {
       this.db.exec("ALTER TABLE sandboxes ADD COLUMN profile TEXT;");
     }
+    if (!sbxCols.includes("context_usage_json")) {
+      this.db.exec("ALTER TABLE sandboxes ADD COLUMN context_usage_json TEXT;");
+    }
 
     const msgCols = this.db
       .query<{ name: string }, []>("PRAGMA table_info(messages)")
@@ -193,16 +241,16 @@ export class StateDB {
 
   listSandboxes(): SandboxRecord[] {
     return this.db
-      .query<SandboxRecord, []>("SELECT * FROM sandboxes ORDER BY updated_at DESC")
-      .all();
+      .query<RawSandboxRow, []>("SELECT * FROM sandboxes ORDER BY updated_at DESC")
+      .all()
+      .map(hydrateSandbox);
   }
 
   getSandbox(name: string): SandboxRecord | null {
-    return (
-      this.db
-        .query<SandboxRecord, [string]>("SELECT * FROM sandboxes WHERE name = ?")
-        .get(name) ?? null
-    );
+    const row = this.db
+      .query<RawSandboxRow, [string]>("SELECT * FROM sandboxes WHERE name = ?")
+      .get(name);
+    return row ? hydrateSandbox(row) : null;
   }
 
   upsertSandbox(input: {
@@ -313,6 +361,12 @@ export class StateDB {
     this.db
       .query("UPDATE sandboxes SET pi_session_id = ?, updated_at = ? WHERE name = ?")
       .run(sessionId, Date.now(), name);
+  }
+
+  setContextUsage(name: string, usage: ContextUsage | null): void {
+    this.db
+      .query("UPDATE sandboxes SET context_usage_json = ?, updated_at = ? WHERE name = ?")
+      .run(usage ? JSON.stringify(usage) : null, Date.now(), name);
   }
 
   getSessionId(record: SandboxRecord): string | null {

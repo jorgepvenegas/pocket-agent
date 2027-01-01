@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { getAdapter } from "./adapters/index.ts";
+import { extractLatestUsageFromLogs, recalculateForModel } from "./context.ts";
 import { StateDB } from "./db.ts";
 import { decodeImageBase64, defaultMediaDir, MediaStore } from "./media.ts";
 import { assertValidProfile, listProfiles } from "./profiles.ts";
@@ -20,7 +21,7 @@ import {
   runSandboxShell,
   uploadSandboxImage,
 } from "./sbx.ts";
-import type { AgentType, ImageAttachment, SandboxSummary } from "./types.ts";
+import type { AgentType, ContextUsage, ImageAttachment, SandboxRecord, SandboxSummary } from "./types.ts";
 import { listUnslothModels } from "./unsloth.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dir, "../public");
@@ -130,6 +131,23 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
       return match.effective_working_dir;
     }
     return "/home/agent/workspace";
+  }
+
+  function resolveSandboxContextUsage(record: SandboxRecord): ContextUsage {
+    const active = runner.getActiveRunSnapshot(record.name);
+    if (active) {
+      return active.contextUsage;
+    }
+    const effectiveModel = record.model ?? getAdapter(record.agent).defaultModel;
+    let stored = record.context_usage;
+    if (!stored) {
+      const recovered = extractLatestUsageFromLogs(db.listLogs(record.name, 200), effectiveModel);
+      if (recovered) {
+        stored = recovered;
+        db.setContextUsage(record.name, recovered);
+      }
+    }
+    return recalculateForModel(stored, effectiveModel);
   }
 
   async function buildSandboxList(): Promise<SandboxSummary[]> {
@@ -450,7 +468,14 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
               typeof body.model === "string" && body.model.trim() ? body.model.trim() : null;
           }
           const updated = db.updateSandboxSettings(name, patch);
-          return json({ sandbox: updated });
+          const contextUsage = updated ? resolveSandboxContextUsage(updated) : null;
+          if (updated && contextUsage && updated.context_usage) {
+            db.setContextUsage(name, contextUsage);
+          }
+          if (contextUsage) {
+            runner.publish(name, "context", { runId: null, contextUsage });
+          }
+          return json({ sandbox: updated, contextUsage });
         }
 
         // DELETE /api/sandboxes/:name
@@ -497,11 +522,13 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
           const mergedMessages = active?.message
             ? messages.map((m) => (m.id === active.message!.id ? active.message! : m))
             : messages;
+          const contextUsage = resolveSandboxContextUsage(record);
           return json({
             sandbox: record,
             busy: Boolean(active),
             activeRunId: active?.runId ?? null,
             statusMessage: active?.statusMessage ?? null,
+            contextUsage,
             messages: mergedMessages,
           });
         }
@@ -604,10 +631,17 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
 
               // Immediate snapshot so reconnecting clients catch up seamlessly
               const active = runner.getActiveRunSnapshot(name);
+              const rec = db.getSandbox(name);
+              const contextUsage = active
+                ? active.contextUsage
+                : rec
+                  ? resolveSandboxContextUsage(rec)
+                  : null;
               send("snapshot", {
                 busy: Boolean(active),
                 activeRunId: active?.runId ?? null,
                 statusMessage: active?.statusMessage ?? null,
+                contextUsage,
                 message: active?.message ?? null,
               });
 

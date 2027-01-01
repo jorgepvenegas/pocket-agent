@@ -5,6 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { piAdapter } from "../src/adapters/pi.ts";
 import { shellQuote, type NormalizedEvent } from "../src/adapters/types.ts";
+import {
+  buildContextUsage,
+  calculateContextTokensFromRaw,
+  extractLatestUsageFromLogs,
+  recalculateForModel,
+  rememberUnslothContextWindows,
+  resolveModelContextWindow,
+} from "../src/context.ts";
 import { StateDB } from "../src/db.ts";
 import { decodeImageBase64, MediaStore, mimeForImagePath } from "../src/media.ts";
 import { assertValidProfile, getProfile, listProfiles } from "../src/profiles.ts";
@@ -619,6 +627,246 @@ describe("Specialized sandbox profiles", () => {
         name: body.sandbox.name,
         profile: "research",
       });
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe("Context window tracking & visualization", () => {
+  test("pi parser extracts usage from message_update/message_end and compaction lifecycle", () => {
+    const parser = piAdapter.createParser();
+
+    // Zero usage on streaming delta is ignored
+    const zeroEvents = parser.parseLine(
+      JSON.stringify({
+        type: "message_update",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+        assistantMessageEvent: { type: "text_delta", delta: "hi" },
+      })
+    );
+    expect(zeroEvents).toEqual([{ type: "text_delta", delta: "hi" }]);
+
+    // Non-zero usage on message_update is emitted
+    const updateUsage = parser.parseLine(
+      JSON.stringify({
+        type: "message_update",
+        usage: { input: 1771, output: 248, cacheRead: 12288, cacheWrite: 0, reasoning: 106, totalTokens: 14307 },
+        assistantMessageEvent: { type: "text_end", content: "done" },
+      })
+    );
+    expect(updateUsage).toEqual([
+      {
+        type: "usage",
+        usage: {
+          input: 1771,
+          output: 248,
+          cacheRead: 12288,
+          cacheWrite: 0,
+          reasoning: 106,
+          totalTokens: 14307,
+        },
+      },
+    ]);
+
+    // message_end emits exact provider usage (and skips errored/aborted)
+    const endUsage = parser.parseLine(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "deepseek",
+          model: "deepseek-flash",
+          stopReason: "toolUse",
+          content: [{ type: "text", text: "checking" }],
+          usage: { input: 145, output: 666, cacheRead: 38144, cacheWrite: 0, reasoning: 86, totalTokens: 38955 },
+        },
+      })
+    );
+    expect(endUsage).toEqual([
+      {
+        type: "usage",
+        usage: {
+          input: 145,
+          output: 666,
+          cacheRead: 38144,
+          cacheWrite: 0,
+          reasoning: 86,
+          totalTokens: 38955,
+          provider: "deepseek",
+          model: "deepseek-flash",
+        },
+      },
+    ]);
+
+    const abortedEnd = parser.parseLine(
+      JSON.stringify({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "aborted",
+          usage: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150 },
+        },
+      })
+    );
+    expect(abortedEnd).toEqual([]);
+
+    expect(parser.parseLine(JSON.stringify({ type: "compaction_start", reason: "threshold" }))).toEqual([
+      { type: "compaction_start", reason: "threshold" },
+    ]);
+    expect(parser.parseLine(JSON.stringify({ type: "compaction_end", aborted: false }))).toEqual([
+      { type: "compaction_end", aborted: false, errorMessage: undefined },
+    ]);
+  });
+
+  test("context window resolution, calculation, and log backfill", () => {
+    expect(resolveModelContextWindow("deepseek/deepseek-flash")).toBe(1_000_000);
+    expect(resolveModelContextWindow("deepseek/deepseek-v4-pro")).toBe(1_000_000);
+    expect(resolveModelContextWindow("unsloth/unsloth/some-new-model")).toBe(131_072);
+    rememberUnslothContextWindows([{ id: "unsloth/custom-64k", contextWindow: 65_536 }]);
+    expect(resolveModelContextWindow("unsloth/unsloth/custom-64k")).toBe(65_536);
+    expect(resolveModelContextWindow("custom/unknown-model")).toBeNull();
+
+    expect(
+      calculateContextTokensFromRaw({ input: 500, output: 200, cacheRead: 1000, cacheWrite: 0 })
+    ).toBe(1700);
+
+    const usage = buildContextUsage({
+      usedTokens: 40_000,
+      contextWindow: 100_000,
+      inputTokens: 1_000,
+      cacheReadTokens: 38_000,
+      outputTokens: 1_000,
+      model: "deepseek/deepseek-flash",
+    });
+    expect(usage.availableTokens).toBe(60_000);
+    expect(usage.percentUsed).toBe(40);
+
+    const recalc = recalculateForModel(usage, "unsloth/unsloth/custom-64k");
+    expect(recalc.contextWindow).toBe(65_536);
+    expect(recalc.availableTokens).toBe(25_536);
+    expect(recalc.percentUsed).toBe(61);
+
+    const recovered = extractLatestUsageFromLogs(
+      [
+        {
+          stream: "stdout",
+          line: JSON.stringify({
+            type: "message_end",
+            message: {
+              role: "assistant",
+              provider: "deepseek",
+              model: "deepseek-flash",
+              stopReason: "stop",
+              usage: { input: 862, output: 232, cacheRead: 39040, cacheWrite: 0, totalTokens: 40134 },
+            },
+          }),
+          created_at: 123456,
+        },
+      ],
+      "deepseek/deepseek-flash"
+    );
+    expect(recovered).toMatchObject({
+      usedTokens: 40134,
+      contextWindow: 1_000_000,
+      availableTokens: 959866,
+      cacheReadTokens: 39040,
+      inputTokens: 862,
+      outputTokens: 232,
+      estimated: false,
+    });
+  });
+
+  test("messages, PATCH model switch, and SSE snapshot expose live/persisted contextUsage", async () => {
+    const { db, handleRequest } = createServer(":memory:", {
+      listLiveSandboxesFn: async () => [
+        { name: "ctx-box", status: "running", effective_working_dir: "/home/agent/workspace" },
+      ],
+    });
+
+    try {
+      db.upsertSandbox({
+        name: "ctx-box",
+        agent: "pi",
+        model: "deepseek/deepseek-flash",
+        working_dir: "/home/agent/workspace",
+      });
+
+      // Fresh sandbox reports 0 used and full 1M context available
+      const initialRes = await handleRequest(
+        new Request("http://localhost/api/sandboxes/ctx-box/messages")
+      );
+      expect(initialRes.status).toBe(200);
+      const initialData = (await initialRes.json()) as {
+        contextUsage: { usedTokens: number; contextWindow: number; availableTokens: number; percentUsed: number };
+      };
+      expect(initialData.contextUsage).toMatchObject({
+        usedTokens: 0,
+        contextWindow: 1_000_000,
+        availableTokens: 1_000_000,
+        percentUsed: 0,
+      });
+
+      // Backfills from existing stdout pi logs when context_usage_json isn't populated yet
+      db.appendLog(
+        "ctx-box",
+        "stdout",
+        JSON.stringify({
+          type: "message_end",
+          message: {
+            role: "assistant",
+            provider: "deepseek",
+            model: "deepseek-flash",
+            stopReason: "stop",
+            usage: { input: 2000, output: 500, cacheRead: 47500, cacheWrite: 0, totalTokens: 50000 },
+          },
+        })
+      );
+
+      const backfillRes = await handleRequest(
+        new Request("http://localhost/api/sandboxes/ctx-box/messages")
+      );
+      const backfillData = (await backfillRes.json()) as {
+        contextUsage: { usedTokens: number; contextWindow: number; availableTokens: number; percentUsed: number };
+      };
+      expect(backfillData.contextUsage).toMatchObject({
+        usedTokens: 50_000,
+        contextWindow: 1_000_000,
+        availableTokens: 950_000,
+        percentUsed: 5,
+      });
+
+      // Switching model recalculates context window and available tokens immediately
+      const patchRes = await handleRequest(
+        new Request("http://localhost/api/sandboxes/ctx-box", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: "unsloth/unsloth/Qwen4-35B-A3B-MLX-4bit" }),
+        })
+      );
+      expect(patchRes.status).toBe(200);
+      const patchData = (await patchRes.json()) as {
+        contextUsage: { usedTokens: number; contextWindow: number; availableTokens: number; percentUsed: number };
+      };
+      expect(patchData.contextUsage).toMatchObject({
+        usedTokens: 50_000,
+        contextWindow: 131_072,
+        availableTokens: 81_072,
+      });
+      expect(patchData.contextUsage.percentUsed).toBeCloseTo(38.1, 1);
+
+      // SSE stream immediately sends contextUsage in its snapshot event
+      const streamRes = await handleRequest(
+        new Request("http://localhost/api/sandboxes/ctx-box/stream")
+      );
+      expect(streamRes.status).toBe(200);
+      const reader = streamRes.body!.getReader();
+      const { value } = await reader.read();
+      await reader.cancel();
+      const chunk = new TextDecoder().decode(value);
+      expect(chunk).toContain("event: snapshot");
+      expect(chunk).toContain('"usedTokens":50000');
+      expect(chunk).toContain('"availableTokens":81072');
     } finally {
       db.close();
     }

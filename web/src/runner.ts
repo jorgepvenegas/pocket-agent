@@ -1,10 +1,19 @@
 import { basename } from "node:path";
 import { getAdapter, type NormalizedEvent } from "./adapters/index.ts";
+import {
+  buildContextUsage,
+  calculateContextTokensFromRaw,
+  CHARS_PER_TOKEN,
+  ESTIMATED_IMAGE_CHARS,
+  extractLatestUsageFromLogs,
+  resolveModelContextWindow,
+} from "./context.ts";
 import type { StateDB } from "./db.ts";
 import { MediaStore } from "./media.ts";
 import { cancelRemoteRun, sshBaseArgs } from "./sbx.ts";
 import type {
   AgentType,
+  ContextUsage,
   ImageAttachment,
   LogEntry,
   MessageRecord,
@@ -40,6 +49,39 @@ interface ActiveRun {
   thinking: string;
   toolCalls: ToolCallItem[];
   images: ImageAttachment[];
+  contextWindow: number | null;
+  baselineTokens: number;
+  baselineInput: number;
+  baselineOutput: number;
+  baselineCacheRead: number;
+  baselineCacheWrite: number;
+  baselineReasoning: number;
+  pendingStreamChars: number;
+  pendingStreamImages: number;
+  hasExactUsage: boolean;
+  compacting: boolean;
+  contextUsage: ContextUsage;
+}
+
+function computeActiveContextUsage(active: ActiveRun): ContextUsage {
+  const estChars =
+    active.pendingStreamChars + active.pendingStreamImages * ESTIMATED_IMAGE_CHARS;
+  const streamingTokens = estChars > 0 ? Math.ceil(estChars / CHARS_PER_TOKEN) : 0;
+  const usedTokens = active.baselineTokens + streamingTokens;
+  const estimated = !active.hasExactUsage || streamingTokens > 0;
+  return buildContextUsage({
+    usedTokens,
+    contextWindow: active.contextWindow,
+    inputTokens: active.baselineInput,
+    outputTokens: active.baselineOutput,
+    cacheReadTokens: active.baselineCacheRead,
+    cacheWriteTokens: active.baselineCacheWrite,
+    reasoningTokens: active.baselineReasoning,
+    streamingTokens,
+    estimated,
+    compacting: active.compacting,
+    model: active.model,
+  });
 }
 
 export class TurnRunner {
@@ -61,6 +103,7 @@ export class TurnRunner {
     model: string | null;
     statusMessage: string | null;
     message: MessageRecord | null;
+    contextUsage: ContextUsage;
   } | null {
     const active = this.activeRuns.get(sandboxName);
     if (!active) return null;
@@ -80,6 +123,7 @@ export class TurnRunner {
       model: active.model,
       statusMessage: active.statusMessage,
       message,
+      contextUsage: active.contextUsage,
     };
   }
 
@@ -203,6 +247,11 @@ export class TurnRunner {
       assistant_message_id: assistantMessage.id,
     });
 
+    const prevUsage =
+      record.context_usage ??
+      extractLatestUsageFromLogs(this.db.listLogs(opts.sandboxName, 200), model);
+    const contextWindow = resolveModelContextWindow(model);
+
     const active: ActiveRun = {
       runId,
       sandboxName: opts.sandboxName,
@@ -219,7 +268,24 @@ export class TurnRunner {
       thinking: "",
       toolCalls: [],
       images: [],
+      contextWindow,
+      baselineTokens: prevUsage?.usedTokens ?? 0,
+      baselineInput: prevUsage?.inputTokens ?? 0,
+      baselineOutput: prevUsage?.outputTokens ?? 0,
+      baselineCacheRead: prevUsage?.cacheReadTokens ?? 0,
+      baselineCacheWrite: prevUsage?.cacheWriteTokens ?? 0,
+      baselineReasoning: prevUsage?.reasoningTokens ?? 0,
+      pendingStreamChars: agentPrompt.length,
+      pendingStreamImages: (opts.userImages ?? []).length,
+      hasExactUsage: false,
+      compacting: false,
+      contextUsage: buildContextUsage({
+        usedTokens: prevUsage?.usedTokens ?? 0,
+        contextWindow,
+        model,
+      }),
     };
+    active.contextUsage = computeActiveContextUsage(active);
     this.activeRuns.set(opts.sandboxName, active);
 
     this.log(
@@ -232,6 +298,11 @@ export class TurnRunner {
       runId,
       userMessage,
       assistantMessage,
+      contextUsage: active.contextUsage,
+    });
+    this.publish(opts.sandboxName, "context", {
+      runId,
+      contextUsage: active.contextUsage,
     });
 
     // Run autoload + stream consumption detached from the HTTP request lifecycle
@@ -279,13 +350,44 @@ export class TurnRunner {
     parser: { parseLine(line: string): NormalizedEvent[] }
   ): Promise<void> {
     let flushTimer: ReturnType<typeof setTimeout> | null = null;
+    let contextTimer: ReturnType<typeof setTimeout> | null = null;
     let errorMessage: string | null = null;
     const stderrTail: string[] = [];
+
+    const emitContextNow = (persist = false) => {
+      if (contextTimer) {
+        clearTimeout(contextTimer);
+        contextTimer = null;
+      }
+      active.contextUsage = computeActiveContextUsage(active);
+      if (persist) {
+        this.db.setContextUsage(active.sandboxName, active.contextUsage);
+      }
+      this.publish(active.sandboxName, "context", {
+        runId: active.runId,
+        contextUsage: active.contextUsage,
+      });
+    };
+
+    const scheduleContextEmit = () => {
+      if (!contextTimer) {
+        contextTimer = setTimeout(() => emitContextNow(false), 350);
+      }
+    };
 
     const flushToDb = () => {
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
+      }
+      if (contextTimer) {
+        clearTimeout(contextTimer);
+        contextTimer = null;
+      }
+      active.compacting = false;
+      active.contextUsage = computeActiveContextUsage(active);
+      if (active.contextUsage.usedTokens > 0 && (active.hasExactUsage || finalStatus === "done")) {
+        this.db.setContextUsage(active.sandboxName, active.contextUsage);
       }
       this.db.updateMessage(active.assistantMessageId, {
         content: active.content,
@@ -308,7 +410,9 @@ export class TurnRunner {
           break;
         case "thinking_delta":
           active.thinking += evt.delta;
+          active.pendingStreamChars += evt.delta.length;
           scheduleFlush();
+          scheduleContextEmit();
           this.publish(active.sandboxName, "thinking_delta", {
             runId: active.runId,
             messageId: active.assistantMessageId,
@@ -317,12 +421,59 @@ export class TurnRunner {
           break;
         case "text_delta":
           active.content += evt.delta;
+          active.pendingStreamChars += evt.delta.length;
           scheduleFlush();
+          scheduleContextEmit();
           this.publish(active.sandboxName, "text_delta", {
             runId: active.runId,
             messageId: active.assistantMessageId,
             delta: evt.delta,
           });
+          break;
+        case "usage": {
+          const usedTokens = calculateContextTokensFromRaw(evt.usage);
+          if (usedTokens > 0) {
+            active.baselineTokens = usedTokens;
+            active.baselineInput = evt.usage.input;
+            active.baselineOutput = evt.usage.output;
+            active.baselineCacheRead = evt.usage.cacheRead;
+            active.baselineCacheWrite = evt.usage.cacheWrite;
+            active.baselineReasoning = evt.usage.reasoning ?? 0;
+            active.pendingStreamChars = 0;
+            active.pendingStreamImages = 0;
+            active.hasExactUsage = true;
+            active.compacting = false;
+            emitContextNow(true);
+          }
+          break;
+        }
+        case "compaction_start":
+          active.compacting = true;
+          this.setRunStatus(active, "Compacting conversation context…");
+          this.log(
+            active.sandboxName,
+            "system",
+            `Context compaction started${evt.reason ? ` (${evt.reason})` : ""}`,
+            active.runId
+          );
+          emitContextNow(false);
+          break;
+        case "compaction_end":
+          active.compacting = false;
+          if (active.statusMessage === "Compacting conversation context…") {
+            this.setRunStatus(active, null);
+          }
+          this.log(
+            active.sandboxName,
+            "system",
+            evt.aborted
+              ? "Context compaction aborted"
+              : evt.errorMessage
+                ? `Context compaction failed: ${evt.errorMessage}`
+                : "Context compaction finished",
+            active.runId
+          );
+          emitContextNow(false);
           break;
         case "tool_start": {
           const item: ToolCallItem = {
@@ -409,7 +560,15 @@ export class TurnRunner {
             }
           }
 
+          if (evt.output) {
+            active.pendingStreamChars += evt.output.length;
+          }
+          if (evt.images && evt.images.length > 0) {
+            active.pendingStreamImages += evt.images.length;
+          }
+
           flushToDb();
+          emitContextNow(false);
           this.publish(active.sandboxName, "tool_end", {
             runId: active.runId,
             messageId: active.assistantMessageId,
@@ -489,7 +648,16 @@ export class TurnRunner {
           );
         }
         // Ensure sandbox pi config and UNSLOTH_API_KEY placeholder are in sync
-        const syncModels = models.some((m) => m.id === unslothModelId)
+        const matchedUnsloth = models.find((m) => m.id === unslothModelId);
+        const resolvedWin = resolveModelContextWindow(
+          active.model,
+          matchedUnsloth?.contextWindow
+        );
+        if (resolvedWin !== active.contextWindow) {
+          active.contextWindow = resolvedWin;
+          emitContextNow(false);
+        }
+        const syncModels = matchedUnsloth
           ? models
           : [...models, { id: unslothModelId, displayName: unslothModelId.split("/").pop() || unslothModelId }];
         await syncUnslothToSandbox(active.sandboxName, syncModels);
@@ -534,6 +702,15 @@ export class TurnRunner {
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
+      }
+      if (contextTimer) {
+        clearTimeout(contextTimer);
+        contextTimer = null;
+      }
+      active.compacting = false;
+      active.contextUsage = computeActiveContextUsage(active);
+      if (active.contextUsage.usedTokens > 0 && (active.hasExactUsage || finalStatus === "done")) {
+        this.db.setContextUsage(active.sandboxName, active.contextUsage);
       }
 
       // Close any lingering running tools
@@ -590,8 +767,15 @@ export class TurnRunner {
         exitCode,
         error: errorMessage,
         message: finalMessage,
+        contextUsage: active.contextUsage,
       });
     } catch (err) {
+      if (contextTimer) {
+        clearTimeout(contextTimer);
+        contextTimer = null;
+      }
+      active.compacting = false;
+      active.contextUsage = computeActiveContextUsage(active);
       const msg = active.cancelled
         ? "Turn stopped by user"
         : err instanceof Error
@@ -617,8 +801,13 @@ export class TurnRunner {
         status: finalStatus,
         error: msg,
         message: this.db.getMessage(active.assistantMessageId),
+        contextUsage: active.contextUsage,
       });
     } finally {
+      if (contextTimer) {
+        clearTimeout(contextTimer);
+        contextTimer = null;
+      }
       this.setRunStatus(active, null);
       this.activeRuns.delete(active.sandboxName);
     }

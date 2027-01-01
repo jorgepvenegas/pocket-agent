@@ -1,3 +1,4 @@
+import type { RawUsageData } from "../context.ts";
 import type { AgentType } from "../types.ts";
 
 export interface RawImageBlock {
@@ -9,6 +10,9 @@ export type NormalizedEvent =
   | { type: "session"; sessionId: string }
   | { type: "thinking_delta"; delta: string }
   | { type: "text_delta"; delta: string }
+  | { type: "usage"; usage: RawUsageData }
+  | { type: "compaction_start"; reason?: string }
+  | { type: "compaction_end"; aborted?: boolean; errorMessage?: string }
   | { type: "tool_start"; id: string; name: string; args: unknown }
   | { type: "tool_update"; id: string; name: string; output: string }
   | {

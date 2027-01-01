@@ -1,3 +1,4 @@
+import { extractRawUsage } from "../context.ts";
 import {
   buildRemoteWrapper,
   extractContentImages,
@@ -46,6 +47,10 @@ export function createPiParser(): LineParser {
           events.push({ type: "text_delta", delta: ame.delta });
         } else if (ame.type === "text_end" && typeof ame.content === "string") {
           lastAssistantText = ame.content;
+        }
+        const updateUsage = extractRawUsage(obj.usage);
+        if (updateUsage) {
+          events.push({ type: "usage", usage: updateUsage });
         }
         return events;
       }
@@ -104,8 +109,34 @@ export function createPiParser(): LineParser {
           } else {
             const text = extractContentText(msg.content);
             if (text) lastAssistantText = text;
+            if (msg.stopReason !== "aborted") {
+              const msgUsage = extractRawUsage(msg.usage, {
+                provider: msg.provider,
+                model: msg.model,
+              });
+              if (msgUsage) {
+                events.push({ type: "usage", usage: msgUsage });
+              }
+            }
           }
         }
+        return events;
+      }
+
+      if (type === "compaction_start") {
+        events.push({
+          type: "compaction_start",
+          reason: typeof obj.reason === "string" ? obj.reason : undefined,
+        });
+        return events;
+      }
+
+      if (type === "compaction_end") {
+        events.push({
+          type: "compaction_end",
+          aborted: Boolean(obj.aborted),
+          errorMessage: typeof obj.errorMessage === "string" ? obj.errorMessage : undefined,
+        });
         return events;
       }
 

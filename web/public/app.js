@@ -9,6 +9,8 @@ const state = {
   currentName: null,
   currentSandbox: null,
   messages: [],
+  contextUsage: null,
+  contextExpanded: false,
   busy: false,
   statusMessage: null,
   sse: null,
@@ -67,6 +69,26 @@ function relativeTime(ts) {
   if (diff < 3600) return `${Math.floor(diff / 60)}m`;
   if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
   return `${Math.floor(diff / 86400)}d`;
+}
+
+function formatTokensCompact(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return "0";
+  if (num < 1000) return String(Math.round(num));
+  if (num < 999_500) {
+    const k = num / 1000;
+    const str = k >= 100 ? k.toFixed(1) : k >= 10 ? k.toFixed(1) : k.toFixed(1);
+    return `${str.replace(/\.0$/, "")}K`;
+  }
+  const m = num / 1_000_000;
+  const str = m >= 10 ? m.toFixed(1) : m.toFixed(2);
+  return `${str.replace(/\.?0+$/, "")}M`;
+}
+
+function formatTokensFull(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num < 0) return "0";
+  return Math.round(num).toLocaleString();
 }
 
 let toastTimer = null;
@@ -284,8 +306,11 @@ function showHome() {
   state.view = "home";
   state.currentName = null;
   state.currentSandbox = null;
+  state.contextUsage = null;
+  state.contextExpanded = false;
   state.pendingImages = [];
   renderPendingAttachments();
+  renderContextBar();
   $("view-chat").classList.remove("active");
   $("view-home").classList.add("active");
   if (location.hash) history.replaceState(null, "", "/");
@@ -298,8 +323,11 @@ async function openSandbox(name) {
   clearInterval(state.homeTimer);
   state.view = "chat";
   state.currentName = name;
+  state.contextUsage = null;
+  state.contextExpanded = false;
   state.pendingImages = [];
   renderPendingAttachments();
+  renderContextBar();
   $("view-home").classList.remove("active");
   $("view-chat").classList.add("active");
   $("chat-title").textContent = name;
@@ -793,9 +821,11 @@ async function loadMessages(name, scrollBottom = false) {
     if (state.currentName !== name) return;
     state.currentSandbox = data.sandbox;
     state.messages = data.messages || [];
+    state.contextUsage = data.contextUsage || null;
     state.busy = Boolean(data.busy);
     state.statusMessage = data.statusMessage || null;
     renderChatHeader();
+    renderContextBar();
     renderMessages(scrollBottom);
     renderComposerState();
   } catch (err) {
@@ -813,6 +843,184 @@ function renderChatHeader() {
   if (s.model) parts.push(s.model);
   if (s.repo_name) parts.push(s.repo_name);
   $("chat-subtitle").textContent = parts.join(" · ");
+}
+
+function toggleContextDetails() {
+  state.contextExpanded = !state.contextExpanded;
+  renderContextBar();
+}
+
+function renderContextBar() {
+  const bar = $("context-bar");
+  if (!bar) return;
+  const ctx = state.contextUsage;
+  if (!ctx || state.view !== "chat") {
+    bar.classList.add("hidden");
+    return;
+  }
+
+  bar.classList.remove("hidden");
+  bar.classList.toggle("expanded", state.contextExpanded);
+  $("btn-context-toggle").setAttribute("aria-expanded", state.contextExpanded ? "true" : "false");
+
+  const used = Math.max(0, Number(ctx.usedTokens) || 0);
+  const win = typeof ctx.contextWindow === "number" && ctx.contextWindow > 0 ? ctx.contextWindow : null;
+  const avail = win !== null ? Math.max(0, win - used) : null;
+  const rawPct = win !== null ? (used / win) * 100 : null;
+  const clampedPct = rawPct !== null ? Math.min(100, Math.max(0, rawPct)) : 0;
+
+  let level = "ok";
+  if (ctx.compacting) {
+    level = "compacting";
+  } else if (rawPct !== null && rawPct >= 85) {
+    level = "danger";
+  } else if (rawPct !== null && rawPct >= 65) {
+    level = "warn";
+  }
+  bar.setAttribute("data-level", level);
+
+  const prefix = ctx.estimated && used > 0 ? "~" : "";
+  $("context-label").textContent = ctx.compacting ? "Compacting" : "Context";
+  $("context-used-text").textContent =
+    win !== null
+      ? `${prefix}${formatTokensCompact(used)} / ${formatTokensCompact(win)}`
+      : `${prefix}${formatTokensCompact(used)} used`;
+
+  $("context-avail-text").textContent =
+    avail !== null ? `${formatTokensCompact(avail)} free` : "window unknown";
+
+  const pctLabel =
+    ctx.compacting
+      ? "…"
+      : rawPct === null
+        ? "—"
+        : rawPct > 0 && rawPct < 1
+          ? "<1%"
+          : `${Math.round(rawPct)}%`;
+  $("context-pct-text").textContent = pctLabel;
+
+  const progressEl = $("context-progressbar");
+  progressEl.setAttribute("aria-valuenow", String(Math.round(clampedPct)));
+
+  const segCache = $("context-seg-cache");
+  const segInput = $("context-seg-input");
+  const segOutput = $("context-seg-output");
+  const segStream = $("context-seg-stream");
+
+  if (ctx.compacting) {
+    segCache.style.width = "0%";
+    segInput.style.width = "100%";
+    segOutput.style.width = "0%";
+    segStream.style.width = "0%";
+  } else if (win !== null && used > 0) {
+    const cache = Math.max(0, Number(ctx.cacheReadTokens) || 0);
+    const freshInput =
+      Math.max(0, Number(ctx.inputTokens) || 0) + Math.max(0, Number(ctx.cacheWriteTokens) || 0);
+    const output = Math.max(0, Number(ctx.outputTokens) || 0);
+    const streaming = Math.max(0, Number(ctx.streamingTokens) || 0);
+    const knownSum = cache + freshInput + output + streaming;
+
+    // Ensure tiny non-zero usage (e.g. 0.5% of 1M) remains subtly visible on the bar
+    const visualPct = Math.max(clampedPct, 0.8);
+    if (knownSum > 0) {
+      segCache.style.width = `${((cache / knownSum) * visualPct).toFixed(2)}%`;
+      segInput.style.width = `${((freshInput / knownSum) * visualPct).toFixed(2)}%`;
+      segOutput.style.width = `${((output / knownSum) * visualPct).toFixed(2)}%`;
+      segStream.style.width = `${((streaming / knownSum) * visualPct).toFixed(2)}%`;
+    } else {
+      segCache.style.width = "0%";
+      segInput.style.width = `${visualPct.toFixed(2)}%`;
+      segOutput.style.width = "0%";
+      segStream.style.width = "0%";
+    }
+  } else {
+    segCache.style.width = "0%";
+    segInput.style.width = "0%";
+    segOutput.style.width = "0%";
+    segStream.style.width = "0%";
+  }
+
+  const detailsEl = $("context-details");
+  if (!state.contextExpanded) {
+    detailsEl.classList.add("hidden");
+    return;
+  }
+
+  detailsEl.classList.remove("hidden");
+  const freePct = rawPct !== null ? Math.max(0, 100 - rawPct).toFixed(1) : null;
+  const usedPctStr = rawPct !== null ? `${rawPct.toFixed(1)}%` : "—";
+  const cacheTok = Math.max(0, Number(ctx.cacheReadTokens) || 0);
+  const inputTok =
+    Math.max(0, Number(ctx.inputTokens) || 0) + Math.max(0, Number(ctx.cacheWriteTokens) || 0);
+  const outputTok = Math.max(0, Number(ctx.outputTokens) || 0);
+  const reasonTok = Math.max(0, Number(ctx.reasoningTokens) || 0);
+  const streamTok = Math.max(0, Number(ctx.streamingTokens) || 0);
+
+  const legendItems = [];
+  if (cacheTok > 0) {
+    legendItems.push(
+      `<span class="context-legend-item"><span class="context-dot context-dot-cache"></span>Cached ${formatTokensFull(cacheTok)}</span>`
+    );
+  }
+  if (inputTok > 0 || (cacheTok === 0 && outputTok === 0 && streamTok === 0)) {
+    legendItems.push(
+      `<span class="context-legend-item"><span class="context-dot context-dot-input"></span>Input ${formatTokensFull(inputTok)}</span>`
+    );
+  }
+  if (outputTok > 0) {
+    const rSuffix = reasonTok > 0 ? ` (${formatTokensFull(reasonTok)} thinking)` : "";
+    legendItems.push(
+      `<span class="context-legend-item"><span class="context-dot context-dot-output"></span>Output ${formatTokensFull(outputTok)}${escapeHtml(rSuffix)}</span>`
+    );
+  }
+  if (streamTok > 0) {
+    legendItems.push(
+      `<span class="context-legend-item"><span class="context-dot context-dot-stream"></span>Live +~${formatTokensFull(streamTok)}</span>`
+    );
+  }
+
+  let statusNote = "";
+  let noteClass = "context-note";
+  if (ctx.compacting) {
+    statusNote = "Compacting older turns to free up context space…";
+    noteClass += " context-note-warn";
+  } else if (rawPct !== null && rawPct >= 85) {
+    statusNote = "Near context limit — pi will auto-compact soon.";
+    noteClass += " context-note-danger";
+  } else if (rawPct !== null && rawPct >= 65) {
+    statusNote = "Over 65% used — pi auto-compacts near the limit.";
+    noteClass += " context-note-warn";
+  } else if (win === null) {
+    statusNote = "Context window limit unknown for this model.";
+  } else if (ctx.estimated && used > 0) {
+    statusNote = "Live estimate while streaming; snaps to exact provider usage each step.";
+  } else {
+    statusNote = "Exact usage from latest model step.";
+  }
+
+  const modelLabel = ctx.model || state.currentSandbox?.model || "default";
+
+  detailsEl.innerHTML = `
+    <div class="context-stat-grid">
+      <div class="context-stat-card">
+        <span class="context-stat-label">Used</span>
+        <span class="context-stat-value">${prefix}${formatTokensFull(used)}</span>
+        <span class="context-stat-sub">${escapeHtml(usedPctStr)}${ctx.estimated && used > 0 ? " · live" : ""}</span>
+      </div>
+      <div class="context-stat-card avail">
+        <span class="context-stat-label">Available</span>
+        <span class="context-stat-value">${avail !== null ? formatTokensFull(avail) : "—"}</span>
+        <span class="context-stat-sub">${freePct !== null ? `${freePct}% free` : "unknown"}</span>
+      </div>
+      <div class="context-stat-card">
+        <span class="context-stat-label">Window</span>
+        <span class="context-stat-value">${win !== null ? formatTokensCompact(win) : "—"}</span>
+        <span class="context-stat-sub truncate" title="${escapeHtml(modelLabel)}">${escapeHtml(modelLabel.split("/").pop() || modelLabel)}</span>
+      </div>
+    </div>
+    <div class="context-legend">${legendItems.join("")}</div>
+    <div class="${noteClass}"><span>${escapeHtml(statusNote)}</span></div>
+  `;
 }
 
 function renderComposerState() {
@@ -1088,11 +1296,23 @@ function connectSSE(name) {
     const data = JSON.parse(ev.data);
     state.busy = Boolean(data.busy);
     state.statusMessage = data.statusMessage || null;
+    if (data.contextUsage !== undefined) {
+      state.contextUsage = data.contextUsage;
+      renderContextBar();
+    }
     if (data.message) {
       findOrAddMessage(data.message);
       renderMessages(false);
     }
     renderComposerState();
+  });
+
+  es.addEventListener("context", (ev) => {
+    const data = JSON.parse(ev.data);
+    if (data.contextUsage) {
+      state.contextUsage = data.contextUsage;
+      renderContextBar();
+    }
   });
 
   es.addEventListener("status", (ev) => {
@@ -1104,6 +1324,10 @@ function connectSSE(name) {
   es.addEventListener("run_start", (ev) => {
     const data = JSON.parse(ev.data);
     state.busy = true;
+    if (data.contextUsage) {
+      state.contextUsage = data.contextUsage;
+      renderContextBar();
+    }
     if (data.userMessage) findOrAddMessage(data.userMessage);
     if (data.assistantMessage) findOrAddMessage(data.assistantMessage);
     renderComposerState();
@@ -1149,6 +1373,10 @@ function connectSSE(name) {
     const data = JSON.parse(ev.data);
     state.busy = false;
     state.statusMessage = null;
+    if (data.contextUsage) {
+      state.contextUsage = data.contextUsage;
+      renderContextBar();
+    }
     if (data.message) {
       findOrAddMessage(data.message);
     }
@@ -1421,7 +1649,7 @@ async function saveSandboxSettings() {
   const btn = $("btn-save-settings");
   btn.disabled = true;
   try {
-    const { sandbox } = await api(
+    const { sandbox, contextUsage } = await api(
       `/api/sandboxes/${encodeURIComponent(state.currentName)}`,
       {
         method: "PATCH",
@@ -1431,7 +1659,11 @@ async function saveSandboxSettings() {
       }
     );
     state.currentSandbox = sandbox;
+    if (contextUsage !== undefined) {
+      state.contextUsage = contextUsage;
+    }
     renderChatHeader();
+    renderContextBar();
     closeModal("modal-menu");
     showToast(sandbox.model ? `Model set to ${sandbox.model}` : "Reset to default model");
   } catch (err) {
@@ -1476,6 +1708,7 @@ function init() {
   $("btn-refresh-list").addEventListener("click", loadSandboxes);
   $("btn-new-sandbox").addEventListener("click", openNewSandboxModal);
   $("btn-back").addEventListener("click", showHome);
+  $("btn-context-toggle").addEventListener("click", toggleContextDetails);
   $("btn-open-diff").addEventListener("click", openDiffDrawer);
   $("btn-refresh-diff").addEventListener("click", loadDiff);
   $("btn-fetch-mac").addEventListener("click", fetchToMac);

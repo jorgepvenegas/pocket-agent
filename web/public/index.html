@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/app.css?v=6" />
+  <link rel="stylesheet" href="/app.css?v=7" />
 </head>
 <body>
   <div id="app" class="app">
@@ -49,6 +49,42 @@
           <button id="btn-open-menu" class="icon-btn" title="Sandbox settings" aria-label="Menu">⋯</button>
         </div>
       </header>
+
+      <div id="context-bar" class="context-bar hidden" aria-label="Context window usage">
+        <button
+          id="btn-context-toggle"
+          type="button"
+          class="context-bar-trigger"
+          aria-expanded="false"
+          aria-controls="context-details"
+        >
+          <div class="context-bar-top">
+            <span class="context-bar-left min-w-0">
+              <span id="context-label" class="context-label">Context</span>
+              <span id="context-used-text" class="context-metric truncate">0 / 1M</span>
+            </span>
+            <span class="context-bar-right">
+              <span id="context-avail-text" class="context-avail">1M free</span>
+              <span id="context-pct-text" class="context-pct">0%</span>
+              <span class="context-chevron" aria-hidden="true">▾</span>
+            </span>
+          </div>
+          <div
+            id="context-progressbar"
+            class="context-track"
+            role="progressbar"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div id="context-seg-cache" class="context-seg context-seg-cache"></div>
+            <div id="context-seg-input" class="context-seg context-seg-input"></div>
+            <div id="context-seg-output" class="context-seg context-seg-output"></div>
+            <div id="context-seg-stream" class="context-seg context-seg-stream"></div>
+          </div>
+        </button>
+        <div id="context-details" class="context-details hidden"></div>
+      </div>
 
       <main id="chat-messages" class="scroll-body chat-body"></main>
 
@@ -244,6 +280,6 @@
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </div>
 
-  <script type="module" src="/app.js?v=6"></script>
+  <script type="module" src="/app.js?v=7"></script>
 </body>
 </html>

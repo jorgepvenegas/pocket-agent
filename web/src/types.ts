@@ -34,6 +34,23 @@ export interface ToolCallItem {
   images?: ImageAttachment[];
 }
 
+export interface ContextUsage {
+  usedTokens: number;
+  contextWindow: number | null;
+  availableTokens: number | null;
+  percentUsed: number | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  reasoningTokens: number;
+  streamingTokens: number;
+  estimated: boolean;
+  compacting: boolean;
+  model: string | null;
+  updatedAt: number;
+}
+
 export interface SandboxRecord {
   name: string;
   profile: string | null;
@@ -44,6 +61,7 @@ export interface SandboxRecord {
   model: string | null;
   working_dir: string | null;
   pi_session_id: string | null;
+  context_usage: ContextUsage | null;
   created_at: number;
   updated_at: number;
 }

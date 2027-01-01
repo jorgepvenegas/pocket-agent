@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { shellQuote } from "./adapters/types.ts";
+import { rememberUnslothContextWindows } from "./context.ts";
 import { execCmd, sshBaseArgs } from "./sbx.ts";
 
 export const UNSLOTH_PROVIDER = "unsloth";
@@ -224,6 +225,7 @@ export async function listUnslothModels(opts?: {
       });
     }
 
+    rememberUnslothContextWindows(models);
     return { available: true, models };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
