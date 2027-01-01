@@ -1,9 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { shellQuote } from "./adapters/types.ts";
 import { rememberUnslothContextWindows } from "./context.ts";
-import { execCmd, sshBaseArgs } from "./sbx.ts";
+import { execCmd, shellQuote, sshBaseArgs } from "./sbx.ts";
 
 export const UNSLOTH_PROVIDER = "unsloth";
 export const UNSLOTH_HOST_URL = (

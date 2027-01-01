@@ -1,11 +1,22 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, resolve } from "node:path";
-import { getAdapter } from "./adapters/index.ts";
-import { extractLatestUsageFromLogs, recalculateForModel } from "./context.ts";
-import { StateDB } from "./db.ts";
-import { decodeImageBase64, defaultMediaDir, MediaStore } from "./media.ts";
+import { Readable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import type { MutableModels } from "@earendil-works/pi-ai/models";
+import {
+  ConversationBusy,
+  ConversationIdle,
+  type HarnessSettings,
+  type Storage,
+} from "@earendil-works/pi-durable";
+import type { ImageProcessor } from "@earendil-works/pi-durable/tools";
+import { DurableRuntime, type DurableRuntimeOptions, type SubmitImageInput } from "./durable.ts";
+import type { SandboxEnvPool } from "./env-pool.ts";
+import { HostDB } from "./host-db.ts";
+import { defaultMediaDir, MediaStore } from "./media.ts";
+import { DEFAULT_MODEL, refreshUnslothProvider } from "./models.ts";
 import { assertValidProfile, listProfiles } from "./profiles.ts";
-import { TurnRunner } from "./runner.ts";
 import {
   assertValidSandboxName,
   createSandboxHost,
@@ -19,12 +30,12 @@ import {
   parseCreationStep,
   readSandboxImage,
   runSandboxShell,
-  uploadSandboxImage,
 } from "./sbx.ts";
-import type { AgentType, ContextUsage, ImageAttachment, SandboxRecord, SandboxSummary } from "./types.ts";
+import { listConfiguredProviders } from "./secrets.ts";
+import type { AgentType, SandboxSummary } from "./types.ts";
 import { listUnslothModels } from "./unsloth.ts";
 
-const PUBLIC_DIR = resolve(import.meta.dir, "../public");
+const PUBLIC_DIR = resolve(import.meta.dirname, "../public");
 const PORT = Number(process.env.PORT || process.env.SBX_WEB_PORT || 4321);
 const HOST = process.env.HOST || process.env.SBX_WEB_HOST || "127.0.0.1";
 
@@ -36,6 +47,13 @@ function parseAgent(raw: unknown, fallback: AgentType = "pi"): AgentType {
     return "pi";
   }
   throw new Error(`Unsupported agent: ${String(raw)}. Only 'pi' is supported.`);
+}
+
+function parsePositiveInt(raw: string | number | null | undefined): number | null {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isInteger(n) || n <= 0) return null;
+  return n;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -70,13 +88,19 @@ function serveStatic(pathname: string): Response | null {
     return new Response("Forbidden", { status: 403 });
   }
   if (!existsSync(fullPath)) return null;
+  try {
+    if (!statSync(fullPath).isFile()) return null;
+  } catch {
+    return null;
+  }
   const ext = fullPath.slice(fullPath.lastIndexOf("."));
   const contentType = MIME_TYPES[ext] || "application/octet-stream";
   const cacheControl =
     ext === ".svg" || ext === ".png" || ext === ".ico"
       ? "public, max-age=3600"
       : "no-cache, no-store, must-revalidate";
-  return new Response(Bun.file(fullPath), {
+  const bytes = readFileSync(fullPath);
+  return new Response(bytes, {
     headers: {
       "Content-Type": contentType,
       "Cache-Control": cacheControl,
@@ -85,7 +109,7 @@ function serveStatic(pathname: string): Response | null {
 }
 
 function imageResponse(bytes: Uint8Array, mimeType: string, cacheControl: string): Response {
-  return new Response(bytes, {
+  return new Response(Buffer.from(bytes), {
     status: 200,
     headers: {
       "Content-Type": mimeType,
@@ -97,17 +121,56 @@ function imageResponse(bytes: Uint8Array, mimeType: string, cacheControl: string
 }
 
 export interface CreateServerOptions {
+  hostDbPath?: string;
+  durableDbPath?: string;
+  legacyStateDbPath?: string | null;
+  durableStorage?: Storage;
+  models?: MutableModels;
+  envPool?: SandboxEnvPool;
+  envFactory?: DurableRuntimeOptions["envFactory"];
+  images?: ImageProcessor | null;
+  webAccessClientFactory?: DurableRuntimeOptions["webAccessClientFactory"];
+  ensureUnslothLoadedFn?: DurableRuntimeOptions["ensureUnslothLoadedFn"];
+  uploadSandboxImageFn?: DurableRuntimeOptions["uploadSandboxImageFn"];
   createSandboxFn?: typeof createSandboxHost;
+  destroySandboxFn?: typeof destroySandboxHost;
   listLiveSandboxesFn?: typeof listLiveSandboxes;
+  listUnslothModelsFn?: typeof listUnslothModels;
+  listConfiguredProvidersFn?: typeof listConfiguredProviders;
+  repoRoot?: string;
+  kitsDir?: string;
+  settings?: HarnessSettings;
 }
 
-export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) {
-  const db = new StateDB(dbPath);
-  db.recoverStaleRuns();
-  const media = new MediaStore(defaultMediaDir(dbPath));
-  const runner = new TurnRunner(db, media);
+export async function createServer(serverOpts?: CreateServerOptions) {
+  const hostDb = new HostDB(serverOpts?.hostDbPath, {
+    legacyStateDbPath: serverOpts?.legacyStateDbPath,
+  });
+  const media = new MediaStore(defaultMediaDir(serverOpts?.hostDbPath));
+  const runtime = await DurableRuntime.open({
+    hostDb,
+    media,
+    durableDbPath: serverOpts?.durableDbPath,
+    storage: serverOpts?.durableStorage,
+    models: serverOpts?.models,
+    envPool: serverOpts?.envPool,
+    envFactory: serverOpts?.envFactory,
+    images: serverOpts?.images,
+    webAccessClientFactory: serverOpts?.webAccessClientFactory,
+    ensureUnslothLoadedFn: serverOpts?.ensureUnslothLoadedFn,
+    uploadSandboxImageFn: serverOpts?.uploadSandboxImageFn,
+    repoRoot: serverOpts?.repoRoot,
+    kitsDir: serverOpts?.kitsDir,
+    settings: serverOpts?.settings,
+  });
+
   const createSandboxImpl = serverOpts?.createSandboxFn ?? createSandboxHost;
+  const destroySandboxImpl = serverOpts?.destroySandboxFn ?? destroySandboxHost;
   const listLiveSandboxesImpl = serverOpts?.listLiveSandboxesFn ?? listLiveSandboxes;
+  const listUnslothModelsImpl = serverOpts?.listUnslothModelsFn ?? listUnslothModels;
+  const listConfiguredProvidersImpl =
+    serverOpts?.listConfiguredProvidersFn ?? listConfiguredProviders;
+
   const creatingSandboxes = new Map<
     string,
     {
@@ -122,37 +185,38 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
   >();
 
   async function resolveWorkingDir(name: string): Promise<string> {
-    const rec = db.getSandbox(name);
+    const rec = hostDb.getSandbox(name);
     if (rec?.working_dir) return rec.working_dir;
     const live = await listLiveSandboxesImpl();
     const match = live.find((s) => s.name === name);
     if (match?.effective_working_dir) {
-      db.upsertSandbox({ name, working_dir: match.effective_working_dir });
+      hostDb.upsertSandbox({ name, working_dir: match.effective_working_dir });
       return match.effective_working_dir;
     }
     return "/home/agent/workspace";
   }
 
-  function resolveSandboxContextUsage(record: SandboxRecord): ContextUsage {
-    const active = runner.getActiveRunSnapshot(record.name);
-    if (active) {
-      return active.contextUsage;
+  async function resolveTargetSessionId(
+    sandboxName: string,
+    explicitSession: string | number | null | undefined
+  ): Promise<number> {
+    const parsed = parsePositiveInt(explicitSession);
+    if (parsed !== null) return parsed;
+    const workingDir = await resolveWorkingDir(sandboxName);
+    let rec = hostDb.getSandbox(sandboxName);
+    if (!rec) {
+      rec = hostDb.upsertSandbox({ name: sandboxName, working_dir: workingDir });
     }
-    const effectiveModel = record.model ?? getAdapter(record.agent).defaultModel;
-    let stored = record.context_usage;
-    if (!stored) {
-      const recovered = extractLatestUsageFromLogs(db.listLogs(record.name, 200), effectiveModel);
-      if (recovered) {
-        stored = recovered;
-        db.setContextUsage(record.name, recovered);
-      }
-    }
-    return recalculateForModel(stored, effectiveModel);
+    return runtime.ensureDefaultSession(sandboxName, {
+      model: rec.model ?? DEFAULT_MODEL,
+      cwd: rec.working_dir ?? workingDir,
+      profile: rec.profile,
+    });
   }
 
   async function buildSandboxList(): Promise<SandboxSummary[]> {
     const liveList = await listLiveSandboxesImpl();
-    const dbRecords = db.listSandboxes();
+    const dbRecords = hostDb.listSandboxes();
     const dbMap = new Map(dbRecords.map((r) => [r.name, r]));
     const seen = new Set<string>();
     const results: SandboxSummary[] = [];
@@ -170,6 +234,8 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         repoPath: null,
         cloneMode: creating.cloneMode,
         workingDir: "/home/agent/workspace",
+        activeSessionId: null,
+        sessionCount: 0,
         lastPreview: creating.statusMessage,
         lastActivityAt: creating.createdAt,
         createdAt: creating.createdAt,
@@ -181,13 +247,17 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
       if (seen.has(live.name)) continue;
       seen.add(live.name);
       const rec = dbMap.get(live.name);
-      const preview = db.getLastMessagePreview(live.name);
-      const busy = runner.isBusy(live.name);
+      const sessions = hostDb.listSessions(live.name);
+      const [busy, preview] = await Promise.all([
+        runtime.isSandboxBusy(live.name),
+        runtime.getSandboxLastPreview(live.name),
+      ]);
       const liveTs = live.last_used_at ? Date.parse(live.last_used_at) : 0;
       const createdTs =
         rec?.created_at ?? (live.created_at ? Date.parse(live.created_at) : Date.now());
+      const latestSessionTs = sessions[0]?.updated_at ?? 0;
       const lastActivityAt = Math.max(
-        preview?.created_at ?? 0,
+        latestSessionTs,
         rec?.updated_at ?? 0,
         Number.isFinite(liveTs) ? liveTs : 0,
         createdTs
@@ -204,7 +274,9 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         repoPath: rec?.repo_path ?? null,
         cloneMode: rec ? Boolean(rec.clone_mode) : true,
         workingDir: live.effective_working_dir || rec?.working_dir || "/home/agent/workspace",
-        lastPreview: preview?.content?.slice(0, 140) ?? null,
+        activeSessionId: rec?.active_conversation_id ?? sessions[0]?.conversation_id ?? null,
+        sessionCount: sessions.length,
+        lastPreview: preview,
         lastActivityAt,
         createdAt: createdTs,
         managed: Boolean(rec),
@@ -228,12 +300,18 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
     try {
       // Health check
       if (pathname === "/api/health" && method === "GET") {
-        return json({ ok: true, time: Date.now() });
+        const providers = await listConfiguredProvidersImpl();
+        return json({
+          ok: true,
+          time: Date.now(),
+          runtime: "pi-durable",
+          providers,
+        });
       }
 
       // List specialized sandbox profiles
       if (pathname === "/api/profiles" && method === "GET") {
-        const profiles = listProfiles();
+        const profiles = listProfiles(serverOpts?.kitsDir);
         return json({ profiles });
       }
 
@@ -243,9 +321,12 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         return json({ repos });
       }
 
-      // List local Unsloth Studio models (host loopback)
+      // List local Unsloth Studio models (host loopback) and refresh Harness models registry
       if (pathname === "/api/unsloth/models" && method === "GET") {
-        const result = await listUnslothModels();
+        const result = await listUnslothModelsImpl();
+        if (result.available && result.models.length > 0) {
+          refreshUnslothProvider(runtime.models, result.models);
+        }
         return json(result);
       }
 
@@ -258,14 +339,15 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
       // Create sandbox
       if (pathname === "/api/sandboxes" && method === "POST") {
         const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-        const profileObj = assertValidProfile(body.profile);
+        const profileObj = assertValidProfile(body.profile, serverOpts?.kitsDir);
         const profileId = profileObj?.id ?? null;
         const repoPath =
           typeof body.repoPath === "string" && body.repoPath.trim() ? body.repoPath.trim() : null;
         const repoName = repoPath ? basename(repoPath) : null;
-        const rawName = typeof body.name === "string" && body.name.trim()
-          ? body.name.trim()
-          : generateSandboxName(repoName, profileObj?.namePrefix ?? null);
+        const rawName =
+          typeof body.name === "string" && body.name.trim()
+            ? body.name.trim()
+            : generateSandboxName(repoName, profileObj?.namePrefix ?? null);
         const name = assertValidSandboxName(rawName);
         const readOnly = body.readOnly === true || body.workspaceMode === "readonly";
         const cloneMode = !readOnly && body.cloneMode !== false && body.workspaceMode !== "mount";
@@ -273,7 +355,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         const model =
           typeof body.model === "string" && body.model.trim()
             ? body.model.trim()
-            : profileObj?.defaultModel ?? getAdapter(agent).defaultModel;
+            : profileObj?.defaultModel ?? DEFAULT_MODEL;
 
         if (creatingSandboxes.has(name)) {
           return errorJson(`Sandbox '${name}' is already being created`, 409);
@@ -323,7 +405,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
                 } else {
                   creatingEntry.statusMessage = line.slice(0, 140);
                 }
-                runner.log(name, parsed ? "system" : stream, line);
+                runtime.log(name, parsed ? "system" : stream, line);
                 onProgress?.({
                   step: currentStep,
                   stepIndex: currentStepIndex,
@@ -338,7 +420,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
             const match = live.find((s) => s.name === name);
             const workingDir = match?.effective_working_dir || "/home/agent/workspace";
 
-            const record = db.upsertSandbox({
+            const record = hostDb.upsertSandbox({
               name,
               profile: profileId,
               repo_path: repoPath,
@@ -348,7 +430,14 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
               model,
               working_dir: workingDir,
             });
-            return record;
+
+            await runtime.ensureDefaultSession(name, {
+              model,
+              cwd: workingDir,
+              profile: profileId,
+            });
+
+            return hostDb.getSandbox(name) ?? record;
           } finally {
             creatingSandboxes.delete(name);
           }
@@ -416,13 +505,12 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
                 })
                 .catch((err) => {
                   const msg = err instanceof Error ? err.message : String(err);
-                  runner.log(name, "stderr", `Creation failed: ${msg}`);
+                  runtime.log(name, "stderr", `Creation failed: ${msg}`);
                   send("error", { error: msg });
                   finish();
                 });
             },
             cancel() {
-              // Keep host sandbox creation running if the client disconnects
               closed = true;
               if (ping) {
                 clearInterval(ping);
@@ -451,15 +539,16 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         const name = assertValidSandboxName(decodeURIComponent(sbxMatch[1]));
         const sub = sbxMatch[2] || "";
         const subArg = sbxMatch[3] ? decodeURIComponent(sbxMatch[3]) : "";
+        const querySession = url.searchParams.get("session");
 
         // PATCH /api/sandboxes/:name (switch agent/model)
         if (!sub && method === "PATCH") {
           const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
           const workingDir = await resolveWorkingDir(name);
-          if (!db.getSandbox(name)) {
-            db.upsertSandbox({ name, working_dir: workingDir });
+          if (!hostDb.getSandbox(name)) {
+            hostDb.upsertSandbox({ name, working_dir: workingDir });
           }
-          const patch: Parameters<StateDB["updateSandboxSettings"]>[1] = {};
+          const patch: Parameters<HostDB["updateSandboxSettings"]>[1] = {};
           if (body.agent !== undefined) {
             patch.agent = parseAgent(body.agent, "pi");
           }
@@ -467,74 +556,141 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
             patch.model =
               typeof body.model === "string" && body.model.trim() ? body.model.trim() : null;
           }
-          const updated = db.updateSandboxSettings(name, patch);
-          const contextUsage = updated ? resolveSandboxContextUsage(updated) : null;
-          if (updated && contextUsage && updated.context_usage) {
-            db.setContextUsage(name, contextUsage);
+          const updated = hostDb.updateSandboxSettings(name, patch);
+          const sessionId = await resolveTargetSessionId(
+            name,
+            querySession ?? (body.sessionId as string | number | undefined)
+          );
+          if (body.model !== undefined || body.thinkingLevel !== undefined) {
+            await runtime.configureSession(name, sessionId, {
+              ...(body.model !== undefined
+                ? { model: typeof body.model === "string" && body.model.trim() ? body.model.trim() : DEFAULT_MODEL }
+                : {}),
+              ...(body.thinkingLevel !== undefined ? { thinkingLevel: body.thinkingLevel } : {}),
+            });
           }
-          if (contextUsage) {
-            runner.publish(name, "context", { runId: null, contextUsage });
-          }
-          return json({ sandbox: updated, contextUsage });
+          const snapshot = await runtime.getViewSnapshot(name, sessionId);
+          return json({
+            sandbox: updated,
+            sessionId,
+            contextUsage: snapshot.contextUsage,
+            totalCostUsd: snapshot.totalCostUsd,
+          });
         }
 
         // DELETE /api/sandboxes/:name
         if (!sub && method === "DELETE") {
-          if (runner.isBusy(name)) {
-            await runner.cancelTurn(name);
-          }
-          await destroySandboxHost(name);
-          db.deleteSandbox(name);
+          await runtime.closeSandbox(name);
+          await destroySandboxImpl(name);
+          hostDb.deleteSandbox(name);
           media.deleteSandbox(name);
           return json({ ok: true, name });
         }
 
-        // GET /api/sandboxes/:name/image?path=...
-        if (sub === "image" && !subArg && method === "GET") {
-          const rawPath = url.searchParams.get("path") || "";
-          if (!rawPath.trim()) {
-            return errorJson("Query parameter 'path' is required", 400);
-          }
+        // --- Session management routes ---
+
+        // GET /api/sandboxes/:name/sessions
+        if (sub === "sessions" && !subArg && method === "GET") {
           const workingDir = await resolveWorkingDir(name);
-          const { bytes, mimeType } = await readSandboxImage(name, workingDir, rawPath);
-          return imageResponse(bytes, mimeType, "private, max-age=60");
+          if (!hostDb.getSandbox(name)) {
+            hostDb.upsertSandbox({ name, working_dir: workingDir });
+          }
+          const activeSessionId = await runtime.ensureDefaultSession(name, { cwd: workingDir });
+          const sessions = await runtime.listSessions(name);
+          return json({ activeSessionId, sessions });
         }
 
-        // GET /api/sandboxes/:name/media/:file
-        if (sub === "media" && subArg && method === "GET") {
-          const found = media.read(name, subArg);
-          if (!found) {
-            return errorJson("Image not found", 404);
-          }
-          return imageResponse(found.bytes, found.mimeType, "private, max-age=86400, immutable");
+        // POST /api/sandboxes/:name/sessions
+        if (sub === "sessions" && !subArg && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const workingDir = await resolveWorkingDir(name);
+          const rec = hostDb.getSandbox(name) ?? hostDb.upsertSandbox({ name, working_dir: workingDir });
+          const session = await runtime.createSession(name, {
+            title: typeof body.title === "string" ? body.title : null,
+            model:
+              typeof body.model === "string" && body.model.trim()
+                ? body.model.trim()
+                : rec.model ?? DEFAULT_MODEL,
+            thinkingLevel:
+              typeof body.thinkingLevel === "string"
+                ? (body.thinkingLevel as Parameters<DurableRuntime["createSession"]>[1] extends {
+                    thinkingLevel?: infer T;
+                  }
+                    ? T
+                    : never)
+                : undefined,
+            cwd: rec.working_dir ?? workingDir,
+            profile: rec.profile,
+            forkFromSessionId: parsePositiveInt(body.forkFromSessionId as string | number | undefined),
+            forkFromEntryId: parsePositiveInt(body.forkFromEntryId as string | number | undefined),
+          });
+          const sessions = await runtime.listSessions(name);
+          return json({ session, activeSessionId: session.id, sessions }, 201);
         }
+
+        // PATCH /api/sandboxes/:name/sessions/:sessionId
+        if (sub === "sessions" && subArg && method === "PATCH") {
+          const sessionId = parsePositiveInt(subArg);
+          if (!sessionId) return errorJson("Invalid session ID", 400);
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const session = await runtime.updateSession(name, sessionId, {
+            ...(typeof body.title === "string" ? { title: body.title } : {}),
+            ...(body.model !== undefined
+              ? { model: typeof body.model === "string" ? body.model : null }
+              : {}),
+            ...(body.thinkingLevel !== undefined ? { thinkingLevel: body.thinkingLevel } : {}),
+            ...(body.maxTurns !== undefined
+              ? {
+                  maxTurns:
+                    body.maxTurns === null ? null : parsePositiveInt(body.maxTurns as number) ?? null,
+                }
+              : {}),
+            ...(body.active === true ? { active: true } : {}),
+          });
+          const sessions = await runtime.listSessions(name);
+          const activeSessionId = hostDb.getSandbox(name)?.active_conversation_id ?? session.id;
+          return json({ session, activeSessionId, sessions });
+        }
+
+        // DELETE /api/sandboxes/:name/sessions/:sessionId
+        if (sub === "sessions" && subArg && method === "DELETE") {
+          const sessionId = parsePositiveInt(subArg);
+          if (!sessionId) return errorJson("Invalid session ID", 400);
+          const res = await runtime.deleteSession(name, sessionId);
+          const sessions = await runtime.listSessions(name);
+          return json({ ...res, sessions });
+        }
+
+        // --- Conversation routes ---
 
         // GET /api/sandboxes/:name/messages
-        if (sub === "messages" && method === "GET") {
+        if (sub === "messages" && !subArg && method === "GET") {
           const workingDir = await resolveWorkingDir(name);
-          let record = db.getSandbox(name);
+          let record = hostDb.getSandbox(name);
           if (!record) {
-            record = db.upsertSandbox({ name, working_dir: workingDir });
+            record = hostDb.upsertSandbox({ name, working_dir: workingDir });
           }
-          const messages = db.listMessages(name);
-          const active = runner.getActiveRunSnapshot(name);
-          // Overlay live in-memory streaming buffer if active
-          const mergedMessages = active?.message
-            ? messages.map((m) => (m.id === active.message!.id ? active.message! : m))
-            : messages;
-          const contextUsage = resolveSandboxContextUsage(record);
+          const sessionId = await resolveTargetSessionId(name, querySession);
+          const beforeParam = parsePositiveInt(url.searchParams.get("before"));
+          if (beforeParam !== null) {
+            const limit = parsePositiveInt(url.searchParams.get("limit")) ?? 60;
+            const page = await runtime.loadEarlierMessages(name, sessionId, beforeParam, limit);
+            return json({ sessionId, ...page });
+          }
+
+          const [snapshot, sessions] = await Promise.all([
+            runtime.getViewSnapshot(name, sessionId),
+            runtime.listSessions(name),
+          ]);
           return json({
-            sandbox: record,
-            busy: Boolean(active),
-            activeRunId: active?.runId ?? null,
-            statusMessage: active?.statusMessage ?? null,
-            contextUsage,
-            messages: mergedMessages,
+            sandbox: hostDb.getSandbox(name) ?? record,
+            sessions,
+            ...snapshot,
           });
         }
 
         // POST /api/sandboxes/:name/messages
-        if (sub === "messages" && method === "POST") {
+        if (sub === "messages" && !subArg && method === "POST") {
           const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
           const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
           const rawImages = Array.isArray(body.images) ? body.images : [];
@@ -544,123 +700,196 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
           if (rawImages.length > 6) {
             return errorJson("At most 6 images can be attached per message", 400);
           }
+
           const workingDir = await resolveWorkingDir(name);
-          const agent = body.agent ? parseAgent(body.agent) : undefined;
+          if (body.agent !== undefined) {
+            parseAgent(body.agent, "pi");
+          }
+          const sessionId = await resolveTargetSessionId(
+            name,
+            querySession ?? (body.sessionId as string | number | undefined)
+          );
           const model =
             body.model !== undefined
               ? typeof body.model === "string" && body.model.trim()
                 ? body.model.trim()
                 : null
               : undefined;
+          const whenBusy =
+            body.whenBusy === "steer" || body.whenBusy === "followUp" ? body.whenBusy : "followUp";
+          const requestId =
+            typeof body.requestId === "string" && body.requestId.trim()
+              ? body.requestId.trim()
+              : undefined;
 
-          if (agent !== undefined || model !== undefined) {
-            if (!db.getSandbox(name)) {
-              db.upsertSandbox({ name, working_dir: workingDir, agent, model });
-            } else {
-              db.updateSandboxSettings(name, { agent, model });
-            }
-          }
-
-          const userImages: ImageAttachment[] = [];
-          const uploadedPaths: string[] = [];
+          const images: SubmitImageInput[] = [];
           for (const item of rawImages) {
             if (!item || typeof item !== "object") continue;
             const rec = item as Record<string, unknown>;
             if (typeof rec.data !== "string" || !rec.data.trim()) {
               return errorJson("Each attached image must include base64 data", 400);
             }
-            const imgName =
-              typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "image.png";
-            const imgMime = typeof rec.mimeType === "string" ? rec.mimeType : undefined;
-            const { bytes, mimeType } = decodeImageBase64(rec.data, imgMime);
-            const sandboxPath = await uploadSandboxImage(name, imgName, bytes);
-            const saved = media.saveBytes({
-              sandboxName: name,
-              bytes,
-              mimeType,
-              alt: imgName,
-              path: sandboxPath,
+            images.push({
+              data: rec.data,
+              mimeType: typeof rec.mimeType === "string" ? rec.mimeType : undefined,
+              name: typeof rec.name === "string" ? rec.name : undefined,
             });
-            userImages.push(saved);
-            uploadedPaths.push(sandboxPath);
           }
 
-          const promptForAgent =
-            uploadedPaths.length > 0
-              ? [
-                  ...uploadedPaths.map((p) => `[Attached image: ${p}]`),
-                  "",
-                  prompt || "Please inspect the attached image(s).",
-                ].join("\n")
-              : prompt;
-
-          const started = await runner.startTurn({
-            sandboxName: name,
+          const result = await runtime.submitMessage(name, sessionId, {
             prompt,
-            promptForAgent,
-            userImages,
-            agent,
+            images,
             model,
+            thinkingLevel: body.thinkingLevel,
+            whenBusy,
+            requestId,
             workingDir,
           });
-          return json(started, 202);
+          return json(result, 202);
+        }
+
+        // DELETE /api/sandboxes/:name/queue/:submissionId
+        if (sub === "queue" && subArg && method === "DELETE") {
+          const submissionId = parsePositiveInt(subArg);
+          if (!submissionId) return errorJson("Invalid submission ID", 400);
+          const sessionId = await resolveTargetSessionId(name, querySession);
+          const res = await runtime.withdrawSubmission(name, sessionId, submissionId);
+          return json({ ...res, sessionId, submissionId });
         }
 
         // POST /api/sandboxes/:name/cancel
-        if (sub === "cancel" && method === "POST") {
-          const cancelled = await runner.cancelTurn(name);
-          return json({ ok: true, cancelled });
+        if (sub === "cancel" && !subArg && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const sessionId = await resolveTargetSessionId(
+            name,
+            querySession ?? (body.sessionId as string | number | undefined)
+          );
+          const res = await runtime.abortSession(name, sessionId);
+          return json({ ...res, sessionId });
         }
 
-        // GET /api/sandboxes/:name/stream (SSE)
-        if (sub === "stream" && method === "GET") {
+        // POST /api/sandboxes/:name/continue
+        if (sub === "continue" && !subArg && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const sessionId = await resolveTargetSessionId(
+            name,
+            querySession ?? (body.sessionId as string | number | undefined)
+          );
+          const res = await runtime.continueSession(name, sessionId);
+          return json(res, 202);
+        }
+
+        // POST /api/sandboxes/:name/compact
+        if (sub === "compact" && !subArg && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const sessionId = await resolveTargetSessionId(
+            name,
+            querySession ?? (body.sessionId as string | number | undefined)
+          );
+          const instructions =
+            typeof body.instructions === "string" ? body.instructions : undefined;
+          const res = await runtime.compactSession(name, sessionId, instructions);
+          return json(res, 202);
+        }
+
+        // POST /api/sandboxes/:name/reset
+        if (sub === "reset" && !subArg && method === "POST") {
+          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const sessionId = await resolveTargetSessionId(
+            name,
+            querySession ?? (body.sessionId as string | number | undefined)
+          );
+          const handoff = typeof body.handoff === "string" ? body.handoff : undefined;
+          const res = await runtime.resetSession(name, sessionId, handoff);
+          return json(res);
+        }
+
+        // GET /api/sandboxes/:name/stream (SSE backed by Conversation.watch)
+        if (sub === "stream" && !subArg && method === "GET") {
+          const sessionId = await resolveTargetSessionId(name, querySession);
           const encoder = new TextEncoder();
           let cleanup: (() => void) | null = null;
+          let closed = false;
 
           const stream = new ReadableStream<Uint8Array>({
-            start(controller) {
+            async start(controller) {
               const send = (event: string, data: unknown) => {
+                if (closed) return;
                 try {
                   controller.enqueue(
                     encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
                   );
                 } catch {
-                  // stream already closed
+                  closed = true;
+                  cleanup?.();
                 }
               };
 
-              // Immediate snapshot so reconnecting clients catch up seamlessly
-              const active = runner.getActiveRunSnapshot(name);
-              const rec = db.getSandbox(name);
-              const contextUsage = active
-                ? active.contextUsage
-                : rec
-                  ? resolveSandboxContextUsage(rec)
-                  : null;
-              send("snapshot", {
-                busy: Boolean(active),
-                activeRunId: active?.runId ?? null,
-                statusMessage: active?.statusMessage ?? null,
-                contextUsage,
-                message: active?.message ?? null,
-              });
-
-              const unsub = runner.subscribe(name, (evt) => {
-                send(evt.event, evt.data);
-              });
-
-              const ping = setInterval(() => {
-                try {
-                  controller.enqueue(encoder.encode(": ping\n\n"));
-                } catch {
-                  clearInterval(ping);
-                }
-              }, 15_000);
+              let stopWatch: (() => void) | null = null;
+              let unsubSandbox: (() => void) | null = null;
+              let ping: ReturnType<typeof setInterval> | null = null;
 
               cleanup = () => {
-                clearInterval(ping);
-                unsub();
+                if (closed && !stopWatch && !unsubSandbox && !ping) return;
+                closed = true;
+                if (ping) {
+                  clearInterval(ping);
+                  ping = null;
+                }
+                if (stopWatch) {
+                  const fn = stopWatch;
+                  stopWatch = null;
+                  fn();
+                }
+                if (unsubSandbox) {
+                  const fn = unsubSandbox;
+                  unsubSandbox = null;
+                  fn();
+                }
               };
+
+              try {
+                stopWatch = await runtime.watchSession(
+                  name,
+                  sessionId,
+                  (snapshot, isInitial) => {
+                    send(isInitial ? "snapshot" : "view", snapshot);
+                  },
+                  () => {
+                    cleanup?.();
+                    try {
+                      controller.close();
+                    } catch {
+                      // already closed
+                    }
+                  }
+                );
+
+                unsubSandbox = runtime.subscribe(name, (evt) => {
+                  send(evt.event, evt.data);
+                });
+
+                ping = setInterval(() => {
+                  if (closed) {
+                    cleanup?.();
+                    return;
+                  }
+                  try {
+                    controller.enqueue(encoder.encode(": ping\n\n"));
+                  } catch {
+                    cleanup?.();
+                  }
+                }, 15_000);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                send("error", { error: msg });
+                cleanup?.();
+                try {
+                  controller.close();
+                } catch {
+                  // already closed
+                }
+              }
             },
             cancel() {
               cleanup?.();
@@ -677,11 +906,35 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
           });
         }
 
-        // GET /api/sandboxes/:name/diff
-        if (sub === "diff" && method === "GET") {
+        // --- Media, Diff, Fetch, Logs, Exec routes ---
+
+        // GET /api/sandboxes/:name/image?path=...
+        if (sub === "image" && !subArg && method === "GET") {
+          const rawPath = url.searchParams.get("path") || "";
+          if (!rawPath.trim()) {
+            return errorJson("Query parameter 'path' is required", 400);
+          }
           const workingDir = await resolveWorkingDir(name);
-          const diff = await getSandboxDiff(name, workingDir);
-          const rec = db.getSandbox(name);
+          const env = await runtime.getExecutionEnv(name, workingDir);
+          const { bytes, mimeType } = await readSandboxImage(name, workingDir, rawPath, env);
+          return imageResponse(bytes, mimeType, "private, max-age=60");
+        }
+
+        // GET /api/sandboxes/:name/media/:file
+        if (sub === "media" && subArg && method === "GET") {
+          const found = media.read(name, subArg);
+          if (!found) {
+            return errorJson("Image not found", 404);
+          }
+          return imageResponse(found.bytes, found.mimeType, "private, max-age=86400, immutable");
+        }
+
+        // GET /api/sandboxes/:name/diff
+        if (sub === "diff" && !subArg && method === "GET") {
+          const workingDir = await resolveWorkingDir(name);
+          const env = await runtime.getExecutionEnv(name, workingDir);
+          const diff = await getSandboxDiff(name, workingDir, env);
+          const rec = hostDb.getSandbox(name);
           let repoPath = rec?.repo_path ?? null;
           let cloneMode = rec ? Boolean(rec.clone_mode) : false;
 
@@ -691,7 +944,7 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
               repoPath = inspected.cloneSource;
               cloneMode = true;
               if (rec) {
-                db.updateSandboxSettings(name, {
+                hostDb.updateSandboxSettings(name, {
                   repo_path: repoPath,
                   repo_name: basename(repoPath),
                   clone_mode: true,
@@ -709,8 +962,8 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
         }
 
         // POST /api/sandboxes/:name/fetch
-        if (sub === "fetch" && method === "POST") {
-          const rec = db.getSandbox(name);
+        if (sub === "fetch" && !subArg && method === "POST") {
+          const rec = hostDb.getSandbox(name);
           let repoPath = rec?.repo_path ?? null;
           if (!repoPath) {
             const inspected = await inspectSandbox(name);
@@ -723,32 +976,33 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
             );
           }
           const result = await fetchCloneToHost(name, repoPath);
-          runner.log(name, "system", `git fetch ${result.remote}: ${result.output}`);
+          runtime.log(name, "system", `git fetch ${result.remote}: ${result.output}`);
           return json({ ok: true, ...result });
         }
 
         // GET /api/sandboxes/:name/logs
-        if (sub === "logs" && method === "GET") {
+        if (sub === "logs" && !subArg && method === "GET") {
           const limit = Math.min(Number(url.searchParams.get("limit") || 250), 500);
-          const logs = db.listLogs(name, limit);
+          const logs = hostDb.listLogs(name, limit);
           return json({ logs });
         }
 
         // POST /api/sandboxes/:name/exec (quick one-off command from Logs drawer)
-        if (sub === "exec" && method === "POST") {
+        if (sub === "exec" && !subArg && method === "POST") {
           const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
           const command = typeof body.command === "string" ? body.command.trim() : "";
           if (!command) return errorJson("Command is required", 400);
           const workingDir = await resolveWorkingDir(name);
-          runner.log(name, "cmd", `$ ${command}`);
-          const res = await runSandboxShell(name, workingDir, command);
+          const env = await runtime.getExecutionEnv(name, workingDir);
+          runtime.log(name, "cmd", `$ ${command}`);
+          const res = await runSandboxShell(name, workingDir, command, env);
           for (const line of res.stdout.split("\n")) {
-            if (line) runner.log(name, "stdout", line);
+            if (line) runtime.log(name, "stdout", line);
           }
           for (const line of res.stderr.split("\n")) {
-            if (line) runner.log(name, "stderr", line);
+            if (line) runtime.log(name, "stderr", line);
           }
-          runner.log(name, "system", `(exit ${res.exitCode})`);
+          runtime.log(name, "system", `(exit ${res.exitCode})`);
           return json(res);
         }
       }
@@ -757,7 +1011,6 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
       if (method === "GET" || method === "HEAD") {
         const staticResp = serveStatic(pathname);
         if (staticResp) return staticResp;
-        // SPA fallback for client routes
         if (!pathname.startsWith("/api/")) {
           const indexResp = serveStatic("/index.html");
           if (indexResp) return indexResp;
@@ -767,6 +1020,9 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
       return errorJson("Not found", 404);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (err instanceof ConversationBusy || err instanceof ConversationIdle) {
+        return errorJson(msg, 409);
+      }
       const explicitStatus =
         err && typeof err === "object" && "status" in err && typeof err.status === "number"
           ? err.status
@@ -776,16 +1032,149 @@ export function createServer(dbPath?: string, serverOpts?: CreateServerOptions) 
     }
   }
 
-  return { db, media, runner, handleRequest };
+  async function close(): Promise<void> {
+    await runtime.close();
+    hostDb.close();
+  }
+
+  return { hostDb, media, runtime, handleRequest, close };
 }
 
-if (import.meta.main) {
-  const { handleRequest } = createServer();
-  const server = Bun.serve({
-    hostname: HOST,
-    port: PORT,
-    idleTimeout: 255, // Keep SSE streams open cleanly
-    fetch: handleRequest,
+function toWebRequest(req: IncomingMessage): Request {
+  const host = req.headers.host || `${HOST}:${PORT}`;
+  const url = `http://${host}${req.url || "/"}`;
+  const method = req.method || "GET";
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (v === undefined) continue;
+    if (Array.isArray(v)) {
+      for (const item of v) headers.append(k, item);
+    } else {
+      headers.set(k, v);
+    }
+  }
+
+  if (method === "GET" || method === "HEAD") {
+    return new Request(url, { method, headers });
+  }
+
+  const body = Readable.toWeb(req) as ReadableStream<Uint8Array>;
+  return new Request(url, {
+    method,
+    headers,
+    body,
+    // @ts-expect-error Node fetch RequestInit supports duplex: "half" for streaming request bodies
+    duplex: "half",
   });
-  console.log(`sbx-web listening on http://${server.hostname}:${server.port}`);
+}
+
+async function writeWebResponse(webResp: Response, res: ServerResponse): Promise<void> {
+  const headers: Record<string, string> = {};
+  webResp.headers.forEach((value, key) => {
+    headers[key] = value;
+  });
+  res.writeHead(webResp.status, headers);
+
+  if (!webResp.body) {
+    res.end();
+    return;
+  }
+
+  const reader = webResp.body.getReader();
+  let clientClosed = false;
+
+  const onClose = () => {
+    clientClosed = true;
+    void reader.cancel().catch(() => {});
+  };
+  res.once("close", onClose);
+
+  try {
+    while (!clientClosed) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        if (!res.write(value)) {
+          await new Promise<void>((resolveDrain) => {
+            res.once("drain", resolveDrain);
+            res.once("close", resolveDrain);
+          });
+        }
+      }
+    }
+  } catch {
+    // Client aborted stream
+  } finally {
+    res.off("close", onClose);
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
+}
+
+async function startHttpServer(): Promise<void> {
+  const { handleRequest, close } = await createServer();
+
+  const httpServer = createHttpServer((req, res) => {
+    void (async () => {
+      try {
+        const webReq = toWebRequest(req);
+        const webResp = await handleRequest(webReq);
+        await writeWebResponse(webResp, res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        }
+        if (!res.writableEnded) {
+          res.end(JSON.stringify({ error: msg }));
+        }
+      }
+    })();
+  });
+
+  // Disable requestTimeout so long-lived SSE streams stay open cleanly
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 60_000;
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`sbx-web received ${signal}, shutting down cleanly...`);
+    const forceTimer = setTimeout(() => {
+      console.error("sbx-web shutdown timed out, forcing exit");
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    httpServer.close(() => {
+      void close()
+        .then(() => {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        })
+        .catch((err) => {
+          console.error("Error during sbx-web shutdown:", err);
+          clearTimeout(forceTimer);
+          process.exit(1);
+        });
+    });
+    httpServer.closeAllConnections?.();
+  };
+
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`sbx-web (pi-durable) listening on http://${HOST}:${PORT}`);
+  });
+}
+
+const isMain =
+  typeof process.argv[1] === "string" &&
+  resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url));
+
+if (isMain) {
+  void startHttpServer();
 }

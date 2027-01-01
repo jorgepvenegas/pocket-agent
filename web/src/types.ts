@@ -15,7 +15,6 @@ export interface SandboxProfile {
 }
 
 export type MessageStatus = "streaming" | "done" | "error" | "cancelled";
-export type RunStatus = "running" | "done" | "error" | "cancelled";
 
 export interface ImageAttachment {
   url: string;
@@ -24,14 +23,22 @@ export interface ImageAttachment {
   path?: string;
 }
 
+export interface ToolDiagnosticItem {
+  severity: "info" | "warn" | "error";
+  message: string;
+  code?: string;
+}
+
 export interface ToolCallItem {
   id: string;
   name: string;
   args: unknown;
   output: string;
   status: "running" | "done" | "error";
+  slotStatus?: "pending" | "running" | "sleeping" | "waiting" | "done";
   durationMs?: number;
   images?: ImageAttachment[];
+  diagnostics?: ToolDiagnosticItem[];
 }
 
 export interface ContextUsage {
@@ -45,6 +52,7 @@ export interface ContextUsage {
   cacheWriteTokens: number;
   reasoningTokens: number;
   streamingTokens: number;
+  totalCostUsd: number;
   estimated: boolean;
   compacting: boolean;
   model: string | null;
@@ -60,18 +68,66 @@ export interface SandboxRecord {
   agent: AgentType;
   model: string | null;
   working_dir: string | null;
-  pi_session_id: string | null;
-  context_usage: ContextUsage | null;
+  active_conversation_id: number | null;
   created_at: number;
   updated_at: number;
 }
 
-export interface MessageRecord {
-  id: number;
+export interface SandboxSessionRecord {
+  conversation_id: number;
   sandbox_name: string;
-  run_id: string | null;
-  role: "user" | "assistant" | "system";
-  agent: AgentType | null;
+  title: string;
+  archived: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SessionSummary {
+  id: number;
+  title: string;
+  busy: boolean;
+  model: string | null;
+  thinkingLevel: string | null;
+  lastPreview: string | null;
+  createdAt: number;
+  updatedAt: number;
+  isActive: boolean;
+}
+
+export interface QueuedInputItem {
+  id: number;
+  mode: "steer" | "followUp";
+  preview: string;
+}
+
+export interface RunFailureInfo {
+  reason: string;
+  detail?: string;
+  canContinue: boolean;
+}
+
+export interface RetryStatusInfo {
+  attempt: number;
+  from: number;
+  at: number;
+  error: string;
+}
+
+export interface CompactionStatusInfo {
+  trigger: string;
+  blocking: boolean;
+  attempt: number;
+  retry?: {
+    from: number;
+    at: number;
+    error: string;
+  };
+}
+
+export interface ChatItem {
+  id: string;
+  entryId?: number;
+  role: "user" | "assistant" | "system" | "compaction" | "reset";
   model: string | null;
   content: string;
   thinking: string;
@@ -79,28 +135,35 @@ export interface MessageRecord {
   images: ImageAttachment[];
   status: MessageStatus;
   error: string | null;
+  stopReason?: string;
+  compactionReason?: string;
   created_at: number;
   updated_at: number;
 }
 
-export interface RunRecord {
-  id: string;
-  sandbox_name: string;
-  agent: AgentType;
+export interface DurableViewSnapshot {
+  sessionId: number;
+  busy: boolean;
+  statusMessage: string | null;
   model: string | null;
-  prompt: string;
-  assistant_message_id: number | null;
-  status: RunStatus;
-  exit_code: number | null;
-  error: string | null;
-  started_at: number;
-  finished_at: number | null;
+  thinkingLevel: string | null;
+  contextUsage: ContextUsage;
+  totalCostUsd: number;
+  queue: QueuedInputItem[];
+  retry: RetryStatusInfo | null;
+  compacting: boolean;
+  compactions: CompactionStatusInfo[];
+  compactionFailure: string | null;
+  runFailure: RunFailureInfo | null;
+  canContinue: boolean;
+  hasEarlier: boolean;
+  beforeEntryId: number | null;
+  messages: ChatItem[];
 }
 
 export interface LogEntry {
   id: number;
   sandbox_name: string;
-  run_id: string | null;
   stream: "stdout" | "stderr" | "system" | "cmd";
   line: string;
   created_at: number;
@@ -127,6 +190,8 @@ export interface SandboxSummary {
   repoPath: string | null;
   cloneMode: boolean;
   workingDir: string;
+  activeSessionId: number | null;
+  sessionCount: number;
   lastPreview: string | null;
   lastActivityAt: number;
   createdAt: number;
@@ -137,4 +202,9 @@ export interface RepoInfo {
   name: string;
   path: string;
   branch: string | null;
+}
+
+export interface ProvidersStatus {
+  deepseek: boolean;
+  unsloth: boolean;
 }

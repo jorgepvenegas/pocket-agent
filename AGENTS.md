@@ -8,26 +8,27 @@ Run unattended autonomous **`pi`** coding agent runs inside isolated local micro
 
 * **Local (Mac):** `sbx setup ssh` exposes every sandbox at `ssh://<name>.sbx` (no port forwarding, no `--allow-anonymous`, auto-wakes stopped VMs). Registered in `rex hosts` per sandbox.
 * **Remote (iPhone / other Macs):** Connect Rex to this MacBook's built-in Rex Tailscale node (`https://<your-rex-node>.<your-tailnet>.ts.net`), then enter sandboxes via `ssh <name>.sbx` or `./sbx-rex open <name>`.
-* **Security boundary:** Sandboxes intentionally do **not** run Tailscale. Outbound traffic goes through `sbx`'s egress proxy, and API credentials stay on the host via `sbx secret` placeholder injection.
+* **Security boundary:** Sandboxes intentionally do **not** run Tailscale. Outbound traffic goes through `sbx`'s egress proxy. For `sbx-web`, LLM calls run on the host via `@earendil-works/pi-durable` (with host Keychain / Unsloth keys) while untrusted tools execute strictly inside the isolated microVM over `@earendil-works/pi-env` (persistent SSH stdio daemon); `sbx secret` continues handling `GH_TOKEN` and interactive Rex `pi` CLI API placeholders.
 
 ## Repository Layout
 
 * `agents/agents.yaml` — `sbx` v3 base workload kit descriptor (`# syntax=docker/sandbox-kit:3`, `kind: workload`, `com.docker.sandbox/sbx@1`, runtime network allowlist).
 * `agents/agents.dockerfile` — Base image built on `docker.io/sbx/shell:latest`:
   * Latest Node copied from `docker.io/library/node:trixie-slim` (with `libatomic1` + `unzip`)
-  * `pi` (`@earendil-works/pi-coding-agent@latest`) + `npm:pi-web-access` (preinstalled as `agent` for keyless web search & page fetch)
+  * `pi` (`@earendil-works/pi-coding-agent@latest`), `pi-web-access` (`/usr/local/bin/pi-web-access-mcp` for host `pi-durable` MCP web tools + `pi install npm:pi-web-access` as `agent` for interactive CLI), and pre-baked `/usr/local/bin/pi-env` (`@earendil-works/pi-env@1.12.0` Linux daemon binary; `SandboxEnvPool` also auto-deploys `pi-env` into `~/.local/share/pi/tools/pi-env` on first connect for legacy sandboxes)
   * `rex` (`https://pkgs.superlogical.com/rex/install.sh`, `--tarball --channel preview` → `/usr/local/bin/rex` + `rex-net-tailscale`)
 * `kits/<id>/` — Composable `sbx` v3 **mixin kits** (`kind: mixin`, currently `coding`, `research`, `family`). Each folder holds `<id>.yaml`, `<id>.dockerfile` (`FROM scratch` overlay staging skills under `/usr/local/share/sbx-profiles/<id>/skills/` and optional helper scripts under `/usr/local/bin/`), and `profile.json` metadata auto-discovered by both `sbx-rex` and `sbx-web`.
 * `sbx-rex` — Host lifecycle wrapper (`up` with `--profile`/`--kit`/`--clone`/`--ro`, `profiles`, `open`, `keepalive`, `down`, `setup-github`, `sync-git`, `setup-unsloth`, `sync-unsloth`).
-* `sbx-web` — Host wrapper for the mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `install-launchd`).
-* `web/` — Bun + SQLite (`bun:sqlite`) HTTP/SSE backend and vanilla mobile-first PWA frontend (`web/src/{server,db,profiles,sbx,runner,unsloth,media}.ts`, `web/src/adapters/pi.ts`, `web/public/*`, `web/test/adapters.test.ts`). Persists state outside the repo at `~/.cache/sbx-web/state.db` and media at `~/.cache/sbx-web/media/`.
+* `sbx-web` — Host wrapper for the Node 24 (`>=22.19`) mobile web chat PWA (`start`, `stop`, `restart`, `status`, `logs`, `serve`, `setup-keys`, `install-launchd`, `uninstall-launchd`).
+* `web/` — Node 24 (`node:http`, `node:sqlite`, `node:test`) backend powered by `@earendil-works/pi-durable` + `@earendil-works/pi-env` + `@earendil-works/pi-mcp` (`pi-web-access-mcp`) and vanilla mobile-first PWA frontend (`web/src/{server,durable,host-db,projection,env-pool,models,secrets,context,profiles,sbx,unsloth,media,types}.ts`, `web/src/extensions/{sbx-context,web-access,unsloth-autoload}.ts`, `web/public/*`, `web/test/{durable,host}.test.ts`). Persists host state outside the repo at `~/.cache/sbx-web/durable.sqlite`, `~/.cache/sbx-web/host.sqlite`, and `~/.cache/sbx-web/media/`.
 * `README.md` — Short operator quick-reference.
 
 ## Host Prerequisites & Current State
 
 * **Buildx:** Local v3 kit builds require a `docker-container` Buildx driver (currently configured as `sbx-builder`, set active). The default `docker` driver fails with `OCI exporter is not supported`.
 * **SSH:** `sbx setup ssh` manages `~/.ssh/config` for `*.sbx` via `sandboxd.sock`.
-* **Secrets:** GitHub (`github` service secret via `./sbx-rex setup-github`, dynamically resolved via `/opt/homebrew/bin/gh auth token`), DeepSeek (`DEEPSEEK_API_KEY` for `api.deepseek.com`), and local Unsloth Studio (`UNSLOTH_API_KEY` for `host.docker.internal, localhost`, with `sbx settings set secret.allowPlaintextHTTP localhost`) are configured in `sbx secret`. Never hardcode or copy raw secrets into the repo or sandbox filesystem—always use `sbx secret` (and host-only `~/.cache/sbx-rex/unsloth.key` for host-side `sbx-web` / `sbx-rex` Unsloth API calls). `./sbx-rex up` (and `sync-git`) syncs host git `user.name`/`user.email`, rewrites `git@github.com:` / `ssh://git@github.com/` to `https://github.com/`, and configures `gh auth setup-git` so SSH-origin repos work over HTTPS proxy auth without exposing host SSH keys.
+* **Node 24:** Host `sbx-web` requires Node.js `>=22.19` (Node 24 recommended for native TypeScript execution, `node:sqlite`, and `node:test`).
+* **Secrets:** Host-side `sbx-web` LLM keys are configured via `./sbx-web setup-keys` (stores `DEEPSEEK_API_KEY` in macOS Keychain under service `sbx-web`, or `~/.cache/sbx-web/keys.json` fallback) and reuse `~/.cache/sbx-rex/unsloth.key` for local Unsloth Studio (`http://127.0.0.1:8888/v1`). Inside sandboxes, `sbx secret` continues handling GitHub (`github` service secret via `./sbx-rex setup-github`, dynamically resolved via `/opt/homebrew/bin/gh auth token`) and optional interactive Rex `pi` CLI keys (`DEEPSEEK_API_KEY` for `api.deepseek.com` and `UNSLOTH_API_KEY` for `host.docker.internal, localhost`, with `sbx settings set secret.allowPlaintextHTTP localhost`). Never hardcode or copy raw secrets into the repo or sandbox filesystem. `./sbx-rex up` (and `sync-git`) syncs host git `user.name`/`user.email`, rewrites `git@github.com:` / `ssh://git@github.com/` to `https://github.com/`, and configures `gh auth setup-git` so SSH-origin repos work over HTTPS proxy auth without exposing host SSH keys.
 * **Rex Tailscale:** The Mac's Rex server already runs built-in Tailscale (`https://<your-rex-node>.<your-tailnet>.ts.net`); the standalone macOS Tailscale app does not need to be running on the host.
 
 ## Known Gotchas (Already Solved — Don't Regress)
@@ -44,8 +45,8 @@ Run unattended autonomous **`pi`** coding agent runs inside isolated local micro
 ## Common Verification Commands
 
 ```bash
-# Run web adapter/server unit tests
-cd web && bun test
+# Run web TypeScript check and Node 24 unit/integration tests
+cd web && npm run typecheck && npm test
 
 # Start/check/stop the mobile web chat PWA
 ./sbx-web start && ./sbx-web status && ./sbx-web stop

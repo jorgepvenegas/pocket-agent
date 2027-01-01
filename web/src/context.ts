@@ -1,3 +1,5 @@
+import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
+import { AssistantEntry, type ConversationView, type LiveState, type UsageState } from "@earendil-works/pi-durable";
 import type { ContextUsage } from "./types.ts";
 import { extractUnslothModelId, isUnslothModel } from "./unsloth.ts";
 
@@ -18,7 +20,7 @@ export interface RawUsageData {
 
 /**
  * Known model context windows (in tokens), matched against exact spec or bare model id.
- * DeepSeek values match pi's built-in registry (`pi --list-models`).
+ * DeepSeek values match pi-ai's built-in registry.
  */
 const KNOWN_CONTEXT_WINDOWS: Array<{ pattern: RegExp; tokens: number }> = [
   { pattern: /^(?:deepseek\/)?deepseek-flash$/i, tokens: 1_000_000 },
@@ -66,7 +68,6 @@ export function resolveModelContextWindow(
     const id = extractUnslothModelId(trimmed);
     const cached = unslothContextWindowCache.get(id);
     if (cached && cached > 0) return cached;
-    // Default configured in buildPiModelsConfig / REMOTE_SYNC_PY
     return 131_072;
   }
 
@@ -76,7 +77,6 @@ export function resolveModelContextWindow(
     }
   }
 
-  // Also check bare model id after provider prefix (e.g. "openrouter/claude-sonnet-4")
   const slashIdx = trimmed.indexOf("/");
   if (slashIdx > 0) {
     const bare = trimmed.slice(slashIdx + 1);
@@ -119,6 +119,7 @@ export function buildContextUsage(input: {
   cacheWriteTokens?: number;
   reasoningTokens?: number;
   streamingTokens?: number;
+  totalCostUsd?: number;
   estimated?: boolean;
   compacting?: boolean;
   model?: string | null;
@@ -137,6 +138,10 @@ export function buildContextUsage(input: {
     contextWindow !== null
       ? Math.round((usedTokens / contextWindow) * 1000) / 10
       : null;
+  const totalCostUsd =
+    typeof input.totalCostUsd === "number" && Number.isFinite(input.totalCostUsd) && input.totalCostUsd > 0
+      ? Math.round(input.totalCostUsd * 1_000_000) / 1_000_000
+      : 0;
 
   return {
     usedTokens,
@@ -149,6 +154,7 @@ export function buildContextUsage(input: {
     cacheWriteTokens: Math.max(0, Math.round(input.cacheWriteTokens ?? 0)),
     reasoningTokens: Math.max(0, Math.round(input.reasoningTokens ?? 0)),
     streamingTokens: Math.max(0, Math.round(input.streamingTokens ?? 0)),
+    totalCostUsd,
     estimated: Boolean(input.estimated),
     compacting: Boolean(input.compacting),
     model: input.model ?? null,
@@ -212,57 +218,100 @@ export function extractRawUsage(
   };
 }
 
-/**
- * Attempts to recover the most recent exact usage from stored pi stdout NDJSON log lines.
- */
-export function extractLatestUsageFromLogs(
-  logLines: Array<{ stream: string; line: string; created_at?: number }>,
-  fallbackModel: string | null | undefined
-): ContextUsage | null {
-  for (let i = logLines.length - 1; i >= 0; i--) {
-    const entry = logLines[i];
-    if (entry.stream !== "stdout") continue;
-    const trimmed = entry.line.trim();
-    if (!trimmed.startsWith("{") || !trimmed.includes('"usage"')) continue;
-    try {
-      const obj = JSON.parse(trimmed) as Record<string, unknown>;
-      let msg: Record<string, unknown> | null = null;
-      if (obj.type === "message_end" || obj.type === "turn_end") {
-        if (obj.message && typeof obj.message === "object") {
-          msg = obj.message as Record<string, unknown>;
-        }
+export function sumDurableUsageCost(usageDoc: UsageState | undefined): number {
+  if (!usageDoc) return 0;
+  let total = 0;
+  const addBucket = (bucket: Record<string, unknown> | undefined) => {
+    if (!bucket || typeof bucket !== "object") return;
+    for (const val of Object.values(bucket)) {
+      if (!val || typeof val !== "object") continue;
+      const cost = (val as Usage).cost;
+      if (cost && typeof cost.total === "number" && Number.isFinite(cost.total) && cost.total > 0) {
+        total += cost.total;
       }
-      if (!msg || msg.role !== "assistant") continue;
-      if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+    }
+  };
+  addBucket(usageDoc.models);
+  addBucket(usageDoc.tools);
+  return Math.round(total * 1_000_000) / 1_000_000;
+}
 
-      const raw = extractRawUsage(msg.usage, {
-        provider: msg.provider,
-        model: msg.model,
-      });
-      if (!raw) continue;
+export function projectUsageFromDurable(
+  view: ConversationView,
+  modelSpec: string | null,
+  modelContextWindow?: number | null
+): { contextUsage: ContextUsage; totalCostUsd: number } {
+  const usageDoc = view.docs["pi.usage"] as UsageState | undefined;
+  const liveDoc = view.docs["pi.live"] as LiveState | undefined;
+  const totalCostUsd = sumDurableUsageCost(usageDoc);
+  const compacting = Boolean(liveDoc?.compactions && liveDoc.compactions.length > 0);
 
-      const effectiveModel =
-        fallbackModel ||
-        (raw.provider && raw.model ? `${raw.provider}/${raw.model}` : raw.model) ||
-        null;
-      const usedTokens = calculateContextTokensFromRaw(raw);
-      return buildContextUsage({
-        usedTokens,
-        contextWindow: resolveModelContextWindow(effectiveModel),
-        inputTokens: raw.input,
-        outputTokens: raw.output,
-        cacheReadTokens: raw.cacheRead,
-        cacheWriteTokens: raw.cacheWrite,
-        reasoningTokens: raw.reasoning ?? 0,
-        streamingTokens: 0,
-        estimated: false,
-        compacting: false,
-        model: effectiveModel,
-        updatedAt: entry.created_at ?? Date.now(),
-      });
-    } catch {
-      // ignore truncated/invalid log line
+  // Find the newest assistant entry after any reset marker that carries non-zero usage
+  let latestUsage: RawUsageData | null = null;
+  let latestTimestamp = Date.now();
+  let effectiveModel = modelSpec;
+
+  for (let i = view.entries.length - 1; i >= 0; i--) {
+    const entry = view.entries[i];
+    if (entry.kind === "pi.reset") {
+      break;
+    }
+    if (!AssistantEntry.is(entry)) continue;
+    const msg = entry.model?.[0] as AssistantMessage | undefined;
+    if (!msg || msg.role !== "assistant") continue;
+    if (msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+    const raw = extractRawUsage(msg.usage, {
+      provider: msg.provider,
+      model: msg.model,
+    });
+    if (raw) {
+      latestUsage = raw;
+      latestTimestamp = msg.timestamp || Date.now();
+      if (!effectiveModel && msg.provider && msg.model) {
+        effectiveModel = `${msg.provider}/${msg.model}`;
+      }
+      break;
     }
   }
-  return null;
+
+  // Add streaming estimate from in-flight partial generation message if present
+  let streamingTokens = 0;
+  const partialMsg = liveDoc?.generation?.message as AssistantMessage | undefined;
+  if (partialMsg && Array.isArray(partialMsg.content)) {
+    const partialUsage = extractRawUsage(partialMsg.usage, {
+      provider: partialMsg.provider,
+      model: partialMsg.model,
+    });
+    if (partialUsage && !latestUsage) {
+      latestUsage = partialUsage;
+    }
+    let partialChars = 0;
+    for (const block of partialMsg.content) {
+      if (block.type === "text" && block.text) partialChars += block.text.length;
+      else if (block.type === "thinking" && block.thinking) partialChars += block.thinking.length;
+    }
+    if (partialChars > 0) {
+      streamingTokens = Math.ceil(partialChars / CHARS_PER_TOKEN);
+    }
+  }
+
+  const baselineTokens = latestUsage ? calculateContextTokensFromRaw(latestUsage) : 0;
+  const contextWindow = resolveModelContextWindow(effectiveModel, modelContextWindow);
+  const contextUsage = buildContextUsage({
+    usedTokens: baselineTokens + streamingTokens,
+    contextWindow,
+    inputTokens: latestUsage?.input ?? 0,
+    outputTokens: latestUsage?.output ?? 0,
+    cacheReadTokens: latestUsage?.cacheRead ?? 0,
+    cacheWriteTokens: latestUsage?.cacheWrite ?? 0,
+    reasoningTokens: latestUsage?.reasoning ?? 0,
+    streamingTokens,
+    totalCostUsd,
+    estimated: streamingTokens > 0,
+    compacting,
+    model: effectiveModel,
+    updatedAt: latestTimestamp,
+  });
+
+  return { contextUsage, totalCostUsd };
 }

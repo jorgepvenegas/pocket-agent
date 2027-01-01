@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { ProfileWorkspaceMode, SandboxProfile } from "./types.ts";
 
-export const REPO_ROOT = resolve(import.meta.dir, "../..");
+export const REPO_ROOT = resolve(import.meta.dirname, "../..");
 export const DEFAULT_KITS_DIR = join(REPO_ROOT, "kits");
 
 const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;

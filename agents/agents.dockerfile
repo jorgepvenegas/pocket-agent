@@ -3,6 +3,8 @@ FROM docker.io/library/node:trixie-slim AS node
 
 FROM docker.io/sbx/shell:latest
 
+ARG TARGETARCH
+
 USER root
 
 # Install latest Node from official node:trixie-slim image
@@ -16,21 +18,33 @@ RUN export HOME=/root \
       ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack; \
     fi
 
-# Install pi
+# Install pi CLI (for interactive Rex sessions), pi-web-access-mcp (for host pi-durable MCP tools),
+# and pre-bake the architecture-matched pi-env daemon binary to /usr/local/bin/pi-env.
 RUN export HOME=/root \
- && npm install -g @earendil-works/pi-coding-agent@latest \
- && rm -rf /root/.npm /root/.cache /root/.config /root/.local
+ && npm install -g @earendil-works/pi-coding-agent@latest pi-web-access \
+ && mkdir -p /tmp/pi-env-pkg \
+ && npm --prefix /tmp/pi-env-pkg install --no-save @earendil-works/pi-env@1.12.0 \
+ && ARCH="${TARGETARCH:-$(uname -m)}" \
+ && case "$ARCH" in \
+      arm64|aarch64) PI_ENV_ARCH="arm64" ;; \
+      amd64|x86_64|x64) PI_ENV_ARCH="x64" ;; \
+      *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;; \
+    esac \
+ && cp "/tmp/pi-env-pkg/node_modules/@earendil-works/pi-env/bin/pi-env-linux-${PI_ENV_ARCH}/pi-env" /usr/local/bin/pi-env \
+ && chmod 0755 /usr/local/bin/pi-env \
+ && rm -rf /tmp/pi-env-pkg /root/.npm /root/.cache /root/.config /root/.local
 
 # Install Rex server + network helpers (rex-net-tailscale, rex-net-pair)
 RUN export HOME=/root \
  && curl -fsSL https://pkgs.superlogical.com/rex/install.sh | sh -s -- --tarball --channel preview \
  && chmod 0755 /usr/local/bin/rex \
- && node -v && pi --version && rex version
+ && node -v && pi --version && rex version \
+ && test -x /usr/local/bin/pi-env && command -v pi-web-access-mcp
 
 USER agent
 WORKDIR /home/agent/workspace
 
-# Preinstall keyless web search & page fetch extension for pi
+# Preinstall keyless web search & page fetch extension for interactive pi CLI
 RUN pi install npm:pi-web-access \
  && rm -rf /home/agent/.npm /home/agent/.cache \
  && pi list

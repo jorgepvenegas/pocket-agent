@@ -22,6 +22,7 @@ Usage:
   ./sbx-web status               Show server and Tailscale Serve status
   ./sbx-web logs                 Tail server logs
   ./sbx-web serve [on|off|status] Manage tailscale serve HTTPS proxy -> http://127.0.0.1:4321
+  ./sbx-web setup-keys [provider] Configure host API keys in macOS Keychain (default: deepseek)
   ./sbx-web install-launchd      Install and load LaunchAgent so sbx-web stays running automatically
   ./sbx-web uninstall-launchd    Unload and remove the LaunchAgent
 EOF
@@ -39,18 +40,39 @@ is_running() {
   return 1
 }
 
-find_bun() {
-  if command -v bun >/dev/null 2>&1; then
-    command -v bun
-    return 0
+node_meets_version() {
+  local bin="$1"
+  [[ -x "$bin" ]] || return 1
+  "$bin" -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit(maj > 22 || (maj === 22 && min >= 19) ? 0 : 1)' >/dev/null 2>&1
+}
+
+find_node() {
+  if command -v node >/dev/null 2>&1; then
+    local bin
+    bin="$(command -v node)"
+    if node_meets_version "$bin"; then
+      echo "$bin"
+      return 0
+    fi
   fi
-  for p in "$HOME/.asdf/shims/bun" "$HOME/.bun/bin/bun" "/opt/homebrew/bin/bun" "/usr/local/bin/bun"; do
-    if [[ -x "$p" ]]; then
+  local candidates=(
+    "/opt/homebrew/bin/node"
+    "/usr/local/bin/node"
+    "$HOME/.asdf/shims/node"
+    "$HOME/.nvm/current/bin/node"
+  )
+  if [[ -d "$HOME/.nvm/versions/node" ]]; then
+    while IFS= read -r p; do
+      candidates+=("$p")
+    done < <(ls -1d "$HOME/.nvm/versions/node"/v*/bin/node 2>/dev/null | sort -Vr)
+  fi
+  for p in "${candidates[@]}"; do
+    if node_meets_version "$p"; then
       echo "$p"
       return 0
     fi
   done
-  echo "Error: bun not found in PATH" >&2
+  echo "Error: Node.js >= 22.19 (Node 24 recommended) not found in PATH" >&2
   exit 1
 }
 
@@ -60,13 +82,13 @@ start_server() {
     return 0
   fi
 
-  local bun_bin
-  bun_bin="$(find_bun)"
-  nohup env PORT="$PORT" HOST="$HOST" "$bun_bin" run "$WEB_DIR/src/server.ts" \
+  local node_bin
+  node_bin="$(find_node)"
+  nohup env PORT="$PORT" HOST="$HOST" "$node_bin" --no-warnings=ExperimentalWarning "$WEB_DIR/src/server.ts" \
     </dev/null >>"$LOG_FILE" 2>&1 &
   echo $! > "$PID_FILE"
 
-  for _ in $(seq 1 25); do
+  for _ in $(seq 1 30); do
     if curl -fsS "http://${HOST}:${PORT}/api/health" >/dev/null 2>&1; then
       echo "sbx-web running (pid $(cat "$PID_FILE")) at http://${HOST}:${PORT}"
       return 0
@@ -83,7 +105,7 @@ stop_server() {
     local pid
     pid="$(cat "$PID_FILE")"
     kill "$pid" 2>/dev/null || true
-    for _ in $(seq 1 15); do
+    for _ in $(seq 1 25); do
       kill -0 "$pid" 2>/dev/null || break
       sleep 0.2
     done
@@ -94,6 +116,73 @@ stop_server() {
     rm -f "$PID_FILE"
     echo "sbx-web is not running"
   fi
+}
+
+setup_keys() {
+  local provider="${1:-deepseek}"
+  case "$provider" in
+    unsloth)
+      exec "$SCRIPT_DIR/sbx-rex" setup-unsloth
+      ;;
+    deepseek)
+      local env_name="DEEPSEEK_API_KEY"
+      local api_key=""
+      if [[ -t 0 ]]; then
+        printf "Enter %s: " "$env_name"
+        IFS= read -rs api_key
+        printf "\n"
+      else
+        IFS= read -r api_key || true
+      fi
+      api_key="$(printf '%s' "$api_key" | tr -d '\r\n')"
+      if [[ -z "$api_key" ]]; then
+        echo "Error: empty API key" >&2
+        exit 1
+      fi
+
+      if [[ "$(uname -s)" == "Darwin" ]] && command -v security >/dev/null 2>&1; then
+        security add-generic-password -U -s "sbx-web" -a "$env_name" -w "$api_key"
+        echo "Stored $env_name in macOS Keychain (service: sbx-web, account: $env_name)."
+      else
+        local keys_file="$CACHE_DIR/keys.json"
+        local node_bin
+        node_bin="$(find_node)"
+        "$node_bin" -e '
+          const fs = require("node:fs");
+          const file = process.argv[1];
+          const keyName = process.argv[2];
+          const keyVal = process.argv[3];
+          let obj = {};
+          try { obj = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+          obj[keyName] = keyVal;
+          fs.writeFileSync(file, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
+          fs.chmodSync(file, 0o600);
+        ' "$keys_file" "$env_name" "$api_key"
+        echo "Stored $env_name in $keys_file (mode 0600)."
+      fi
+
+      if command -v sbx >/dev/null 2>&1 && [[ -t 0 ]]; then
+        printf "Also sync %s into 'sbx secret' for interactive Rex pi CLI? [y/N]: " "$env_name"
+        local reply=""
+        IFS= read -r reply || true
+        if [[ "$reply" =~ ^[Yy]$ ]]; then
+          if printf '%s' "$api_key" | sbx secret set-custom \
+            --host api.deepseek.com \
+            --env "$env_name" \
+            --header Authorization \
+            --value-stdin >/dev/null 2>&1; then
+            echo "Synced $env_name into sbx secret for api.deepseek.com."
+          else
+            echo "Warning: failed to sync $env_name into sbx secret (you can run 'sbx secret set-custom' manually)." >&2
+          fi
+        fi
+      fi
+      ;;
+    *)
+      echo "Error: unsupported provider '$provider'. Supported: deepseek, unsloth" >&2
+      exit 1
+      ;;
+  esac
 }
 
 tailscale_serve() {
@@ -130,8 +219,10 @@ tailscale_serve() {
 }
 
 install_launchd() {
-  local bun_bin
-  bun_bin="$(find_bun)"
+  local node_bin
+  node_bin="$(find_node)"
+  local node_dir
+  node_dir="$(dirname "$node_bin")"
   mkdir -p "${HOME}/Library/LaunchAgents"
   cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -142,8 +233,8 @@ install_launchd() {
   <string>${PLIST_LABEL}</string>
   <key>ProgramArguments</key>
   <array>
-    <string>${bun_bin}</string>
-    <string>run</string>
+    <string>${node_bin}</string>
+    <string>--no-warnings=ExperimentalWarning</string>
     <string>${WEB_DIR}/src/server.ts</string>
   </array>
   <key>WorkingDirectory</key>
@@ -155,7 +246,7 @@ install_launchd() {
     <key>PORT</key>
     <string>${PORT}</string>
     <key>PATH</key>
-    <string>${HOME}/.asdf/shims:${HOME}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${HOME}/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS</string>
+    <string>${node_dir}:${HOME}/.asdf/shims:${HOME}/.nvm/current/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${HOME}/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -223,6 +314,9 @@ case "$cmd" in
     ;;
   serve)
     tailscale_serve "${1:-on}"
+    ;;
+  setup-keys)
+    setup_keys "${1:-deepseek}"
     ;;
   install-launchd)
     install_launchd

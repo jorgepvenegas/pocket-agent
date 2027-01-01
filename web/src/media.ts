@@ -48,7 +48,10 @@ export function normalizeImageMime(mimeType?: string | null, base64?: string): s
   return null;
 }
 
-export function decodeImageBase64(input: string, fallbackMime?: string | null): {
+export function decodeImageBase64(
+  input: string,
+  fallbackMime?: string | null
+): {
   bytes: Uint8Array;
   mimeType: string;
 } {
@@ -94,6 +97,15 @@ export function defaultMediaDir(dbPath?: string): string | null {
   return join(homedir(), ".cache", "sbx-web", "media");
 }
 
+function sanitizeDeterministicStem(key: string): string {
+  const cleaned = key
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .slice(0, 72);
+  return cleaned || "img";
+}
+
 export class MediaStore {
   private readonly dir: string | null;
   private readonly memory = new Map<string, { bytes: Uint8Array; mimeType: string }>();
@@ -111,6 +123,7 @@ export class MediaStore {
     mimeType: string;
     alt?: string;
     path?: string;
+    deterministicKey?: string;
   }): ImageAttachment {
     const mimeType = normalizeImageMime(opts.mimeType);
     if (!mimeType) {
@@ -121,14 +134,19 @@ export class MediaStore {
     }
 
     const ext = EXT_BY_MIME[mimeType] || ".png";
-    const filename = `${crypto.randomUUID()}${ext}`;
+    const filename = opts.deterministicKey
+      ? `${sanitizeDeterministicStem(opts.deterministicKey)}${ext}`
+      : `${crypto.randomUUID()}${ext}`;
     const key = `${opts.sandboxName}/${filename}`;
 
     if (this.dir) {
       const sbxDir = join(this.dir, opts.sandboxName);
-      mkdirSync(sbxDir, { recursive: true });
-      writeFileSync(join(sbxDir, filename), opts.bytes);
-    } else {
+      const target = join(sbxDir, filename);
+      if (!opts.deterministicKey || !existsSync(target)) {
+        mkdirSync(sbxDir, { recursive: true });
+        writeFileSync(target, opts.bytes);
+      }
+    } else if (!opts.deterministicKey || !this.memory.has(key)) {
       this.memory.set(key, { bytes: new Uint8Array(opts.bytes), mimeType });
     }
 
@@ -146,6 +164,7 @@ export class MediaStore {
     mimeType?: string | null;
     alt?: string;
     path?: string;
+    deterministicKey?: string;
   }): ImageAttachment {
     const { bytes, mimeType } = decodeImageBase64(opts.data, opts.mimeType);
     return this.saveBytes({
@@ -154,6 +173,7 @@ export class MediaStore {
       mimeType,
       alt: opts.alt,
       path: opts.path,
+      deterministicKey: opts.deterministicKey,
     });
   }
 

@@ -1,15 +1,21 @@
+import { spawn } from "node:child_process";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
-import { shellQuote } from "./adapters/types.ts";
+import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { MAX_IMAGE_BYTES, mimeForImagePath } from "./media.ts";
 import type { RepoInfo, SbxLiveInfo } from "./types.ts";
 
-export const REPO_ROOT = resolve(import.meta.dir, "../..");
+export const REPO_ROOT = resolve(import.meta.dirname, "../..");
 export const SBX_REX_BIN = join(REPO_ROOT, "sbx-rex");
 export const CODE_DIR = process.env.SBX_WEB_CODE_DIR || join(homedir(), "code");
 
 const SANDBOX_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,48}$/i;
+
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
 
 export function assertValidSandboxName(name: string): string {
   const trimmed = name.trim();
@@ -41,41 +47,108 @@ export function generateSandboxName(repoName?: string | null, prefix?: string | 
 
 export async function execCmd(
   cmd: string[],
-  opts: { cwd?: string; timeoutMs?: number; stdinText?: string } = {}
+  opts: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    stdinText?: string;
+    stdinBytes?: Uint8Array;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const proc = Bun.spawn(cmd, {
-    cwd: opts.cwd,
-    stdin: opts.stdinText !== undefined ? "pipe" : "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  const res = await execCmdBytes(cmd, opts);
+  return {
+    exitCode: res.exitCode,
+    stdout: Buffer.from(res.stdout).toString("utf8"),
+    stderr: Buffer.from(res.stderr).toString("utf8"),
+  };
+}
 
-  if (opts.stdinText !== undefined && proc.stdin) {
-    proc.stdin.write(opts.stdinText);
-    proc.stdin.end();
-  }
+export async function execCmdBytes(
+  cmd: string[],
+  opts: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    stdinText?: string;
+    stdinBytes?: Uint8Array;
+    signal?: AbortSignal;
+  } = {}
+): Promise<{ exitCode: number; stdout: Uint8Array; stderr: Uint8Array }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const [bin, ...args] = cmd;
+    const hasStdin = opts.stdinText !== undefined || opts.stdinBytes !== undefined;
+    const proc = spawn(bin, args, {
+      cwd: opts.cwd,
+      env: opts.env ?? process.env,
+      stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
+    });
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  if (opts.timeoutMs) {
-    timer = setTimeout(() => {
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let settled = false;
+
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (opts.signal && onAbort) {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+      fn();
+    };
+
+    const killProc = () => {
       try {
         proc.kill("SIGTERM");
       } catch {
         // ignore
       }
-    }, opts.timeoutMs);
-  }
+    };
 
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { exitCode, stdout, stderr };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (opts.timeoutMs) {
+      timer = setTimeout(killProc, opts.timeoutMs);
+    }
+
+    let onAbort: (() => void) | undefined;
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        killProc();
+      } else {
+        onAbort = killProc;
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    proc.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    proc.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+    proc.on("error", (err) => {
+      finish(() => rejectPromise(err));
+    });
+
+    proc.on("close", (code) => {
+      finish(() =>
+        resolvePromise({
+          exitCode: code ?? 1,
+          stdout: new Uint8Array(Buffer.concat(stdoutChunks)),
+          stderr: new Uint8Array(Buffer.concat(stderrChunks)),
+        })
+      );
+    });
+
+    if (hasStdin && proc.stdin) {
+      proc.stdin.on("error", () => {
+        // ignore EPIPE if child exits early
+      });
+      if (opts.stdinBytes !== undefined) {
+        proc.stdin.end(Buffer.from(opts.stdinBytes));
+      } else if (opts.stdinText !== undefined) {
+        proc.stdin.end(opts.stdinText);
+      }
+    }
+  });
 }
 
 export function sshBaseArgs(sandboxName: string): string[] {
@@ -95,7 +168,11 @@ export function sshBaseArgs(sandboxName: string): string[] {
 }
 
 export async function listLiveSandboxes(): Promise<SbxLiveInfo[]> {
-  const res = await execCmd(["sbx", "ls", "--json"], { timeoutMs: 10_000 });
+  const res = await execCmd(["sbx", "ls", "--json"], { timeoutMs: 10_000 }).catch(() => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: "",
+  }));
   if (res.exitCode !== 0) {
     return [];
   }
@@ -117,7 +194,11 @@ export interface InspectDetails {
 
 export async function inspectSandbox(name: string): Promise<InspectDetails> {
   const valid = assertValidSandboxName(name);
-  const res = await execCmd(["sbx", "inspect", valid], { timeoutMs: 10_000 });
+  const res = await execCmd(["sbx", "inspect", valid], { timeoutMs: 10_000 }).catch(() => ({
+    exitCode: 1,
+    stdout: "",
+    stderr: "",
+  }));
   const details: InspectDetails = {
     workingDir: null,
     workspace: null,
@@ -170,7 +251,7 @@ export async function createSandboxHost(opts: {
   onOutput?: (evt: { stream: "stdout" | "stderr"; line: string }) => void;
 }): Promise<{ stdout: string; stderr: string }> {
   const valid = assertValidSandboxName(opts.name);
-  const args = [SBX_REX_BIN, "up", valid];
+  const args = ["up", valid];
   if (opts.profile) {
     args.push("--profile", opts.profile);
   }
@@ -187,88 +268,92 @@ export async function createSandboxHost(opts: {
     }
   }
 
-  const proc = Bun.spawn(args, {
-    cwd: REPO_ROOT,
-    env: {
-      ...process.env,
-      BUILDKIT_PROGRESS: "plain",
-    },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
+  return new Promise((resolvePromise, rejectPromise) => {
+    const proc = spawn(SBX_REX_BIN, args, {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        BUILDKIT_PROGRESS: "plain",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
 
-  const timer = setTimeout(() => {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-  }, 300_000);
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+    }, 300_000);
 
-  const stdoutLines: string[] = [];
-  const stderrLines: string[] = [];
+    const stdoutLines: string[] = [];
+    const stderrLines: string[] = [];
 
-  const readLines = async (
-    stream: ReadableStream<Uint8Array> | null,
-    streamName: "stdout" | "stderr",
-    sink: string[]
-  ) => {
-    if (!stream) return;
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    let lastEmitted = "";
+    const attachLineReader = (
+      stream: NodeJS.ReadableStream | null,
+      streamName: "stdout" | "stderr",
+      sink: string[]
+    ) => {
+      if (!stream) return;
+      let buf = "";
+      let lastEmitted = "";
 
-    const emitRaw = (raw: string) => {
-      const cleaned = stripAnsi(raw).trim();
-      if (!cleaned || cleaned === lastEmitted) return;
-      lastEmitted = cleaned;
-      sink.push(cleaned);
-      opts.onOutput?.({ stream: streamName, line: cleaned });
-    };
+      const emitRaw = (raw: string) => {
+        const cleaned = stripAnsi(raw).trim();
+        if (!cleaned || cleaned === lastEmitted) return;
+        lastEmitted = cleaned;
+        sink.push(cleaned);
+        opts.onOutput?.({ stream: streamName, line: cleaned });
+      };
 
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
+      stream.setEncoding("utf8");
+      stream.on("data", (chunk: string) => {
+        buf += chunk;
         const parts = buf.split(/\r\n|\n|\r/);
         buf = parts.pop() ?? "";
         for (const part of parts) {
           emitRaw(part);
         }
-      }
-      buf += decoder.decode();
-      if (buf) {
-        for (const part of buf.split(/\r\n|\n|\r/)) {
-          emitRaw(part);
+      });
+      stream.on("end", () => {
+        if (buf) {
+          for (const part of buf.split(/\r\n|\n|\r/)) {
+            emitRaw(part);
+          }
+          buf = "";
         }
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  };
+      });
+    };
 
-  try {
-    const [, , exitCode] = await Promise.all([
-      readLines(proc.stdout as ReadableStream<Uint8Array>, "stdout", stdoutLines),
-      readLines(proc.stderr as ReadableStream<Uint8Array>, "stderr", stderrLines),
-      proc.exited,
-    ]);
-    const stdout = stdoutLines.join("\n");
-    const stderr = stderrLines.join("\n");
-    if (exitCode !== 0) {
-      const err = (stderrLines.slice(-6).join("\n") || stdoutLines.slice(-6).join("\n") || "sbx-rex up failed").trim();
-      throw new Error(err);
-    }
-    return { stdout, stderr };
-  } finally {
-    clearTimeout(timer);
-  }
+    attachLineReader(proc.stdout, "stdout", stdoutLines);
+    attachLineReader(proc.stderr, "stderr", stderrLines);
+
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      rejectPromise(err);
+    });
+
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      const stdout = stdoutLines.join("\n");
+      const stderr = stderrLines.join("\n");
+      if ((code ?? 1) !== 0) {
+        const errMsg = (
+          stderrLines.slice(-6).join("\n") ||
+          stdoutLines.slice(-6).join("\n") ||
+          "sbx-rex up failed"
+        ).trim();
+        rejectPromise(new Error(errMsg));
+        return;
+      }
+      resolvePromise({ stdout, stderr });
+    });
+  });
 }
 
-export async function destroySandboxHost(name: string): Promise<{ stdout: string; stderr: string }> {
+export async function destroySandboxHost(
+  name: string
+): Promise<{ stdout: string; stderr: string }> {
   const valid = assertValidSandboxName(name);
   const res = await execCmd([SBX_REX_BIN, "down", valid], {
     cwd: REPO_ROOT,
@@ -296,7 +381,6 @@ export async function listCodeRepos(): Promise<RepoInfo[]> {
 
   repos.sort((a, b) => a.name.localeCompare(b.name));
 
-  // Read current branch in parallel (fast local git call)
   await Promise.all(
     repos.map(async (repo) => {
       try {
@@ -410,13 +494,42 @@ print(json.dumps({
 
 export async function getSandboxDiff(
   sandboxName: string,
-  workingDir: string
+  workingDir: string,
+  env?: ExecutionEnv
 ): Promise<DiffResult> {
+  if (env) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    let stdout = "";
+    let stderr = "";
+    try {
+      const res = await env.exec(
+        ["python3", "-c", REMOTE_DIFF_PY, workingDir],
+        {
+          cwd: workingDir,
+          timeout: 20_000,
+          onOutput: (chunk, _ctx, info) => {
+            if (info.stream === "stderr") stderr += chunk;
+            else stdout += chunk;
+          },
+        },
+        withAbortSignal(controller.signal, BACKGROUND_CONTEXT)
+      );
+      if (res.ok && res.value.exitCode === 0 && stdout.trim()) {
+        return JSON.parse(stdout) as DiffResult;
+      }
+      if (!res.ok) {
+        // Fall through to SSH fallback if daemon connection failed
+      } else {
+        throw new Error((stderr || stdout || "Failed to inspect git diff").trim());
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const res = await execCmd(
-    [
-      ...sshBaseArgs(sandboxName),
-      `python3 - ${shellQuote(workingDir)}`,
-    ],
+    [...sshBaseArgs(sandboxName), `python3 - ${shellQuote(workingDir)}`],
     {
       stdinText: REMOTE_DIFF_PY,
       timeoutMs: 20_000,
@@ -431,8 +544,35 @@ export async function getSandboxDiff(
 export async function runSandboxShell(
   sandboxName: string,
   workingDir: string,
-  command: string
+  command: string,
+  env?: ExecutionEnv
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  if (env) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    let stdout = "";
+    let stderr = "";
+    try {
+      const res = await env.exec(
+        command,
+        {
+          cwd: workingDir,
+          timeout: 30_000,
+          onOutput: (chunk, _ctx, info) => {
+            if (info.stream === "stderr") stderr += chunk;
+            else stdout += chunk;
+          },
+        },
+        withAbortSignal(controller.signal, BACKGROUND_CONTEXT)
+      );
+      if (res.ok) {
+        return { exitCode: res.value.exitCode, stdout, stderr };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   const script = [
     "source /etc/sandbox-persistent.sh 2>/dev/null || true",
     `cd ${shellQuote(workingDir)} 2>/dev/null || cd "$HOME/workspace" 2>/dev/null || true`,
@@ -466,12 +606,6 @@ export async function fetchCloneToHost(
     repoPath: resolved,
     output: combined || `Fetched ${remote} into ${basename(resolved)}`,
   };
-}
-
-export async function cancelRemoteRun(sandboxName: string, runId: string): Promise<void> {
-  const pidFile = `/tmp/sbx-web-run-${runId.replace(/[^a-zA-Z0-9_-]/g, "")}.pid`;
-  const cmd = `if [ -f ${shellQuote(pidFile)} ]; then pid=$(cat ${shellQuote(pidFile)}); kill -INT "$pid" 2>/dev/null || true; sleep 0.4; kill -TERM "$pid" 2>/dev/null || true; rm -f ${shellQuote(pidFile)}; fi`;
-  await execCmd([...sshBaseArgs(sandboxName), cmd], { timeoutMs: 8_000 }).catch(() => {});
 }
 
 const REMOTE_READ_IMAGE_PY = `
@@ -528,116 +662,123 @@ export function normalizeRequestedImagePath(rawPath: string): {
 export async function readSandboxImage(
   sandboxName: string,
   workingDir: string,
-  rawPath: string
+  rawPath: string,
+  env?: ExecutionEnv
 ): Promise<{ bytes: Uint8Array; mimeType: string }> {
   const { cleanPath, mimeType } = normalizeRequestedImagePath(rawPath);
 
-  const proc = Bun.spawn(
+  if (env) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    const ctx = withAbortSignal(controller.signal, BACKGROUND_CONTEXT);
+    try {
+      const infoRes = await env.fileInfo(cleanPath, ctx);
+      if (infoRes.ok) {
+        if (infoRes.value.kind !== "file") {
+          const err = new Error(`Image not found: ${cleanPath}`);
+          (err as Error & { status?: number }).status = 404;
+          throw err;
+        }
+        if (infoRes.value.size > MAX_IMAGE_BYTES) {
+          const err = new Error(
+            `Image exceeds ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))}MB limit`
+          );
+          (err as Error & { status?: number }).status = 413;
+          throw err;
+        }
+        const readRes = await env.readBinaryFile(cleanPath, ctx);
+        if (readRes.ok) {
+          return { bytes: readRes.value, mimeType };
+        }
+      } else if (infoRes.error.code === "not_found") {
+        const err = new Error(`Image not found: ${cleanPath}`);
+        (err as Error & { status?: number }).status = 404;
+        throw err;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const res = await execCmdBytes(
     [
       ...sshBaseArgs(sandboxName),
       `python3 - ${shellQuote(workingDir)} ${shellQuote(cleanPath)} ${MAX_IMAGE_BYTES}`,
     ],
     {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
+      stdinText: REMOTE_READ_IMAGE_PY,
+      timeoutMs: 20_000,
     }
   );
 
-  if (proc.stdin) {
-    proc.stdin.write(REMOTE_READ_IMAGE_PY);
-    proc.stdin.end();
+  if (res.exitCode !== 0) {
+    const code = Buffer.from(res.stderr).toString("utf8").trim();
+    if (code === "NOT_FOUND" || res.exitCode === 2) {
+      const err = new Error(`Image not found: ${cleanPath}`);
+      (err as Error & { status?: number }).status = 404;
+      throw err;
+    }
+    if (code === "TOO_LARGE" || res.exitCode === 3) {
+      const err = new Error(
+        `Image exceeds ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))}MB limit`
+      );
+      (err as Error & { status?: number }).status = 413;
+      throw err;
+    }
+    throw new Error(code || `Failed to read image from sandbox (exit ${res.exitCode})`);
   }
 
-  const timer = setTimeout(() => {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-  }, 20_000);
-
-  try {
-    const [stdoutBuf, stderrText, exitCode] = await Promise.all([
-      new Response(proc.stdout).arrayBuffer(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-
-    if (exitCode !== 0) {
-      const code = stderrText.trim();
-      if (code === "NOT_FOUND" || exitCode === 2) {
-        const err = new Error(`Image not found: ${cleanPath}`);
-        (err as Error & { status?: number }).status = 404;
-        throw err;
-      }
-      if (code === "TOO_LARGE" || exitCode === 3) {
-        const err = new Error(`Image exceeds ${Math.round(MAX_IMAGE_BYTES / (1024 * 1024))}MB limit`);
-        (err as Error & { status?: number }).status = 413;
-        throw err;
-      }
-      throw new Error(code || `Failed to read image from sandbox (exit ${exitCode})`);
-    }
-
-    return {
-      bytes: new Uint8Array(stdoutBuf),
-      mimeType,
-    };
-  } finally {
-    clearTimeout(timer);
-  }
+  return {
+    bytes: res.stdout,
+    mimeType,
+  };
 }
 
 export async function uploadSandboxImage(
   sandboxName: string,
   filename: string,
-  bytes: Uint8Array
+  bytes: Uint8Array,
+  env?: ExecutionEnv
 ): Promise<string> {
   const rawBase = basename(filename || "image.png");
   const ext = extname(rawBase).toLowerCase() || ".png";
-  const stem = rawBase
-    .slice(0, rawBase.length - ext.length)
-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40) || "image";
+  const stem =
+    rawBase
+      .slice(0, rawBase.length - ext.length)
+      .replace(/[^a-zA-Z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "image";
   const safeName = `${Date.now()}-${crypto.randomUUID().slice(0, 6)}-${stem}${ext}`;
   const remotePath = `/tmp/sbx-uploads/${safeName}`;
 
-  const proc = Bun.spawn(
-    [
-      ...sshBaseArgs(sandboxName),
-      `mkdir -p /tmp/sbx-uploads && cat > ${shellQuote(remotePath)}`,
-    ],
+  if (env) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    const ctx = withAbortSignal(controller.signal, BACKGROUND_CONTEXT);
+    try {
+      const dirRes = await env.createDir("/tmp/sbx-uploads", { recursive: true }, ctx);
+      if (dirRes.ok) {
+        const writeRes = await env.writeFile(remotePath, bytes, ctx);
+        if (writeRes.ok) {
+          return remotePath;
+        }
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const res = await execCmdBytes(
+    [...sshBaseArgs(sandboxName), `mkdir -p /tmp/sbx-uploads && cat > ${shellQuote(remotePath)}`],
     {
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
+      stdinBytes: bytes,
+      timeoutMs: 20_000,
     }
   );
 
-  if (proc.stdin) {
-    proc.stdin.write(bytes);
-    proc.stdin.end();
+  if (res.exitCode !== 0) {
+    const stderrText = Buffer.from(res.stderr).toString("utf8").trim();
+    throw new Error(stderrText || `Failed to upload image to sandbox (exit ${res.exitCode})`);
   }
-
-  const timer = setTimeout(() => {
-    try {
-      proc.kill("SIGTERM");
-    } catch {
-      // ignore
-    }
-  }, 20_000);
-
-  try {
-    const [stderrText, exitCode] = await Promise.all([
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (exitCode !== 0) {
-      throw new Error(stderrText.trim() || `Failed to upload image to sandbox (exit ${exitCode})`);
-    }
-    return remotePath;
-  } finally {
-    clearTimeout(timer);
-  }
+  return remotePath;
 }
